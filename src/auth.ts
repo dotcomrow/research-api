@@ -1,0 +1,64 @@
+import type { NextFunction, Request, Response } from "express";
+import { createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from "jose";
+import { config } from "./config.js";
+
+declare global {
+  namespace Express {
+    interface Request {
+      identity?: { subject: string; issuer: string; claims: JWTPayload };
+      workspaceId?: string;
+    }
+  }
+}
+
+const jwksByIssuer = new Map(
+  config.oidcIssuers.map((issuer) => [
+    issuer,
+    createRemoteJWKSet(new URL(`${issuer}/protocol/openid-connect/certs`))
+  ])
+);
+
+export function extractBearer(value: string | undefined): string | null {
+  const match = value?.match(/^Bearer\s+([^\s]+)$/i);
+  return match?.[1] ?? null;
+}
+
+export async function authenticate(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const token = extractBearer(req.header("authorization"));
+    if (!token) {
+      res.status(401).json({ error: "missing_bearer_token" });
+      return;
+    }
+    const unverified = decodeJwt(token);
+    const issuer = typeof unverified.iss === "string" ? unverified.iss.replace(/\/$/, "") : "";
+    const jwks = jwksByIssuer.get(issuer);
+    if (!jwks) {
+      res.status(401).json({ error: "unsupported_token_issuer" });
+      return;
+    }
+    const options = config.oidcAudiences.length > 0
+      ? { issuer, audience: config.oidcAudiences }
+      : { issuer };
+    const verified = await jwtVerify(token, jwks, options);
+    if (!verified.payload.sub) {
+      res.status(401).json({ error: "token_subject_missing" });
+      return;
+    }
+    req.identity = { subject: verified.payload.sub, issuer, claims: verified.payload };
+    next();
+  } catch (error) {
+    console.warn("[research-api] token validation failed", error instanceof Error ? error.message : error);
+    res.status(401).json({ error: "invalid_bearer_token" });
+  }
+}
+
+export function requireWorkspace(req: Request, res: Response, next: NextFunction): void {
+  const value = req.header("x-workspace-id")?.trim();
+  if (!value || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
+    res.status(400).json({ error: "valid_x_workspace_id_required" });
+    return;
+  }
+  req.workspaceId = value;
+  next();
+}

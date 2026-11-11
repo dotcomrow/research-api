@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-api
+  namespace: research
+data:
+  PORT: "8080"
+  DB_SSLMODE: "disable"
+  KAFKA_BROKERS: "kafka.kafka.svc.internal.lan:9092"
+  KAFKA_SECURITY_PROTOCOL: "SASL_PLAINTEXT"
+  KAFKA_SASL_MECHANISM: "scram-sha-256"
+  OIDC_ISSUERS: "https://auth.suncoast.systems/realms/internal,https://auth.suncoast.systems/realms/external"
+  OIDC_AUDIENCES: ""
+  OPENAPI_SERVER_URL: "/research"
