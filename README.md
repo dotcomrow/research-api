@@ -23,8 +23,14 @@ Required request headers after authentication:
 - `Authorization: Bearer <keycloak-jwt>`
 - `X-Workspace-ID: <uuid>` for workspace-scoped routes
 
-`POST /v1/workspaces` creates a workspace and its first owner and therefore
-does not require `X-Workspace-ID`.
+`GET /v1/workspaces` discovers memberships for the authenticated issuer and
+subject. `POST /v1/workspaces` creates a workspace and its first owner. These
+two routes do not require `X-Workspace-ID`.
+
+The GUI uses project-scoped browse routes for configured tasks, collection
+runs, artifacts and analyses, observations, processing failures, and question
+history. Mutations remain narrow: project creation, source/task creation, task
+schedule/status updates, run-now, and evidence-grounded questions.
 
 ## Validate
 

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
 import { z, ZodError } from "zod";
-import { authenticate, requireWorkspace } from "./auth.js";
+import { authenticate, principalSubject, requireWorkspace } from "./auth.js";
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
 import { disconnectKafka, publishCommand } from "./kafka.js";
@@ -25,6 +25,11 @@ app.get("/readyz", async (_req, res) => {
 app.get("/openapi.json", (_req, res) => res.json(openApiSpec));
 app.use("/v1", authenticate);
 
+function requestPrincipal(req: Request): string {
+  if (!req.identity) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
+  return principalSubject(req.identity);
+}
+
 const workspaceInput = z.object({
   workspaceKey: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
   name: z.string().min(2).max(160)
@@ -43,10 +48,19 @@ app.post("/v1/workspaces", async (req, res) => {
       `INSERT INTO research.workspace_principals
         (workspace_id, subject_type, subject_id, workspace_role, status)
        VALUES ($1, 'user', $2, 'owner', 'active')`,
-      [workspaceId, req.identity!.subject]);
+      [workspaceId, requestPrincipal(req)]);
     return workspace;
   });
   res.status(201).json({ workspace: record });
+});
+
+app.get("/v1/workspaces", async (req, res) => {
+  const result = await pool.query(
+    `SELECT id, workspace_key, name, status, workspace_role, created_at, updated_at
+     FROM research.list_principal_workspaces($1)`,
+    [requestPrincipal(req)]
+  );
+  res.json({ workspaces: result.rows });
 });
 
 app.use("/v1", requireWorkspace);
@@ -55,7 +69,7 @@ app.use("/v1", async (req: Request, res: Response, next: NextFunction) => {
     const result = await client.query(
       `SELECT 1 FROM research.workspace_principals
        WHERE workspace_id = $1 AND subject_type = 'user' AND subject_id = $2 AND status = 'active'`,
-      [req.workspaceId, req.identity!.subject]);
+      [req.workspaceId, requestPrincipal(req)]);
     return result.rowCount === 1;
   });
   if (!allowed) {
@@ -67,8 +81,12 @@ app.use("/v1", async (req: Request, res: Response, next: NextFunction) => {
 
 app.get("/v1/projects", async (req, res) => {
   const projects = await withWorkspace(req.workspaceId!, (client) => rows(client,
-    `SELECT id, project_key, name, description, research_question, status, settings, created_at, updated_at
-     FROM research.projects WHERE workspace_id = $1 ORDER BY updated_at DESC`, [req.workspaceId]));
+    `SELECT p.id, p.project_key, p.name, p.description, p.research_question, p.status,
+            p.settings, p.created_at, p.updated_at,
+            (SELECT count(*)::int FROM research.collection_specs cs WHERE cs.project_id = p.id) AS task_count,
+            (SELECT count(*)::int FROM research.artifacts a WHERE a.project_id = p.id) AS artifact_count,
+            (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count
+     FROM research.projects p WHERE p.workspace_id = $1 ORDER BY p.updated_at DESC`, [req.workspaceId]));
   res.json({ projects });
 });
 
@@ -89,7 +107,7 @@ app.post("/v1/projects", async (req, res) => {
         (workspace_id, project_key, name, description, research_question, created_by)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, project_key, name, description, research_question, status, created_at`,
-      [req.workspaceId, input.projectKey, input.name, input.description ?? null, input.researchQuestion ?? null, req.identity!.subject]);
+      [req.workspaceId, input.projectKey, input.name, input.description ?? null, input.researchQuestion ?? null, requestPrincipal(req)]);
     await client.query(
       `INSERT INTO research.project_domain_packs
         (project_id, domain_pack_key, domain_pack_version)
@@ -100,9 +118,27 @@ app.post("/v1/projects", async (req, res) => {
   res.status(201).json({ project });
 });
 
+app.get("/v1/projects/:projectId", async (req, res) => {
+  const project = await withWorkspace(req.workspaceId!, async (client) => {
+    const [record] = await rows(client,
+      `SELECT p.id, p.project_key, p.name, p.description, p.research_question, p.status,
+              p.settings, p.created_at, p.updated_at,
+              (SELECT count(*)::int FROM research.collection_specs cs WHERE cs.project_id = p.id) AS task_count,
+              (SELECT count(*)::int FROM research.collection_runs cr WHERE cr.project_id = p.id) AS run_count,
+              (SELECT count(*)::int FROM research.artifacts a WHERE a.project_id = p.id) AS artifact_count,
+              (SELECT count(*)::int FROM research.evidence_items ei WHERE ei.project_id = p.id) AS evidence_count,
+              (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count
+       FROM research.projects p WHERE p.id = $1`, [req.params.projectId]);
+    return record;
+  });
+  if (!project) return res.status(404).json({ error: "project_not_found" });
+  res.json({ project });
+});
+
 app.get("/v1/source-types", async (req, res) => {
   const sourceTypes = await withWorkspace(req.workspaceId!, (client) => rows(client,
-    `SELECT source_type_key, category, name, auth_type, capabilities, policy
+    `SELECT source_type_key, category, name, auth_type, enabled_by_default, capabilities, policy,
+            source_type_key IN ('manual-note','public-web','public-api','rss-atom') AS connector_available
      FROM research.source_types ORDER BY category, name`));
   res.json({ sourceTypes });
 });
@@ -150,6 +186,159 @@ app.post("/v1/projects/:projectId/sources", async (req, res) => {
     return { connection, query, collectionSpec: spec };
   });
   res.status(201).json(result);
+});
+
+app.get("/v1/projects/:projectId/sources", async (req, res) => {
+  const tasks = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT cs.id AS task_id, cs.spec_key, cs.name, cs.status,
+            cs.schedule_type, cs.schedule_expression, cs.schedule_timezone, cs.next_run_at,
+            cs.created_at, cs.updated_at,
+            sc.id AS source_connection_id, sc.source_type_key, sc.connection_key,
+            sc.name AS source_name, sc.status AS source_status, sc.configuration AS connection_configuration,
+            sq.id AS query_id, sq.query_key, sq.query_text, sq.query_definition,
+            latest.id AS latest_run_id, latest.status AS latest_run_status,
+            latest.requested_at AS latest_run_requested_at, latest.finished_at AS latest_run_finished_at,
+            latest.records_seen AS latest_records_seen, latest.artifacts_created AS latest_artifacts_created,
+            latest.error_summary AS latest_error_summary
+     FROM research.collection_specs cs
+     JOIN research.source_connections sc ON sc.id = cs.source_connection_id
+     LEFT JOIN research.search_queries sq ON sq.id = cs.search_query_id
+     LEFT JOIN LATERAL (
+       SELECT cr.id, cr.status, cr.requested_at, cr.finished_at, cr.records_seen,
+              cr.artifacts_created, cr.error_summary
+       FROM research.collection_runs cr
+       WHERE cr.collection_spec_id = cs.id
+       ORDER BY cr.requested_at DESC LIMIT 1
+     ) latest ON true
+     WHERE cs.project_id = $1
+     ORDER BY cs.updated_at DESC`, [req.params.projectId]));
+  res.json({ tasks });
+});
+
+const taskUpdateInput = z.object({
+  name: z.string().min(2).max(160).optional(),
+  status: z.enum(["draft", "active", "paused", "archived"]).optional(),
+  scheduleType: z.enum(["manual", "interval", "cron"]).optional(),
+  scheduleExpression: z.string().max(160).nullable().optional(),
+  scheduleTimezone: z.string().max(80).optional(),
+  queryText: z.string().max(8000).nullable().optional(),
+  queryDefinition: z.record(z.string(), z.unknown()).optional(),
+  connectionConfiguration: z.record(z.string(), z.unknown()).optional()
+}).refine((value) => Object.keys(value).length > 0, { message: "at_least_one_update_required" });
+
+app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) => {
+  const input = taskUpdateInput.parse(req.body);
+  const task = await withWorkspace(req.workspaceId!, async (client) => {
+    const existing = await client.query(
+      `SELECT cs.id, cs.search_query_id, cs.source_connection_id
+       FROM research.collection_specs cs WHERE cs.id = $1 AND cs.project_id = $2`,
+      [req.params.specId, req.params.projectId]);
+    if (existing.rowCount !== 1) return null;
+    const current = existing.rows[0]!;
+    await client.query(
+      `UPDATE research.collection_specs SET
+         name = COALESCE($2, name),
+         status = COALESCE($3, status),
+         schedule_type = COALESCE($4, schedule_type),
+         schedule_expression = CASE WHEN $5 THEN $6 ELSE schedule_expression END,
+         schedule_timezone = COALESCE($7, schedule_timezone),
+         next_run_at = CASE
+           WHEN COALESCE($4, schedule_type) = 'manual' OR COALESCE($3, status) <> 'active' THEN NULL
+           WHEN $4 IS NOT NULL OR $5 OR $7 IS NOT NULL THEN now()
+           ELSE next_run_at
+         END,
+         updated_at = now()
+       WHERE id = $1`,
+      [req.params.specId, input.name ?? null, input.status ?? null, input.scheduleType ?? null,
+       input.scheduleExpression !== undefined, input.scheduleExpression ?? null, input.scheduleTimezone ?? null]);
+    if (input.queryText !== undefined || input.queryDefinition !== undefined) {
+      await client.query(
+        `UPDATE research.search_queries SET
+           query_text = CASE WHEN $2 THEN $3 ELSE query_text END,
+           query_definition = COALESCE($4, query_definition),
+           updated_at = now()
+         WHERE id = $1`,
+        [current.search_query_id, input.queryText !== undefined, input.queryText ?? null, input.queryDefinition ?? null]);
+    }
+    if (input.connectionConfiguration !== undefined) {
+      await client.query(
+        `UPDATE research.source_connections SET configuration = $2, updated_at = now()
+         WHERE id = $1`, [current.source_connection_id, input.connectionConfiguration]);
+    }
+    const [updated] = await rows(client,
+      `SELECT id AS task_id, spec_key, name, status, schedule_type, schedule_expression,
+              schedule_timezone, next_run_at, updated_at
+       FROM research.collection_specs WHERE id = $1`, [req.params.specId]);
+    return updated;
+  });
+  if (!task) return res.status(404).json({ error: "collection_spec_not_found" });
+  res.json({ task });
+});
+
+app.get("/v1/projects/:projectId/runs", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(200).default(50).parse(req.query.limit);
+  const runs = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT cr.id, cr.collection_spec_id AS task_id, cs.name AS task_name,
+            sc.source_type_key, cr.status, cr.requested_at, cr.started_at, cr.finished_at,
+            cr.records_seen, cr.artifacts_created, cr.artifacts_updated, cr.errors_count,
+            cr.error_summary, cr.correlation_id
+     FROM research.collection_runs cr
+     JOIN research.collection_specs cs ON cs.id = cr.collection_spec_id
+     JOIN research.source_connections sc ON sc.id = cs.source_connection_id
+     WHERE cr.project_id = $1
+     ORDER BY cr.requested_at DESC LIMIT $2`, [req.params.projectId, limit]));
+  res.json({ runs });
+});
+
+app.get("/v1/projects/:projectId/artifacts", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(200).default(50).parse(req.query.limit);
+  const artifacts = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT a.id, a.title, a.canonical_url, a.media_type, a.published_at, a.captured_at,
+            a.content_bytes, a.storage_profile, sc.source_type_key, sc.name AS source_name,
+            analysis.summary_text, analysis.result AS analysis_result,
+            analysis.confidence, analysis.model_ref,
+            processing.status AS processing_status, processing.error_summary AS processing_error
+     FROM research.artifacts a
+     JOIN research.source_connections sc ON sc.id = a.source_connection_id
+     LEFT JOIN LATERAL (
+       SELECT aa.summary_text, aa.result, aa.confidence, aa.model_ref
+       FROM research.artifact_analyses aa WHERE aa.artifact_id = a.id
+       ORDER BY aa.created_at DESC LIMIT 1
+     ) analysis ON true
+     LEFT JOIN LATERAL (
+       SELECT pr.status, pr.error_summary
+       FROM research.processing_runs pr WHERE pr.artifact_id = a.id
+       ORDER BY pr.started_at DESC NULLS LAST LIMIT 1
+     ) processing ON true
+     WHERE a.project_id = $1
+     ORDER BY a.captured_at DESC LIMIT $2`, [req.params.projectId, limit]));
+  res.json({ artifacts });
+});
+
+app.get("/v1/projects/:projectId/observations", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(500).default(100).parse(req.query.limit);
+  const observations = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT o.id, o.observation_type, o.label, o.polarity, o.value_text, o.value_number,
+            o.confidence, o.evidence_count, o.model_ref, o.observed_at,
+            e.entity_key, e.display_name AS entity_name,
+            ei.id AS evidence_item_id, a.title AS artifact_title, a.canonical_url
+     FROM research.observations o
+     LEFT JOIN research.entities e ON e.id = o.entity_id
+     LEFT JOIN research.observation_evidence oe ON oe.observation_id = o.id
+     LEFT JOIN research.evidence_items ei ON ei.id = oe.evidence_item_id
+     LEFT JOIN research.artifacts a ON a.id = ei.artifact_id
+     WHERE o.project_id = $1
+     ORDER BY o.observed_at DESC LIMIT $2`, [req.params.projectId, limit]));
+  res.json({ observations });
+});
+
+app.get("/v1/projects/:projectId/processing-failures", async (req, res) => {
+  const failures = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT id, stage, source_reference, correlation_id, error_class, error_message,
+            retryable, attempts, created_at, resolved_at
+     FROM research.processing_failures WHERE project_id = $1
+     ORDER BY created_at DESC LIMIT 100`, [req.params.projectId]));
+  res.json({ failures });
 });
 
 app.get("/v1/projects/:projectId/opportunities", async (req, res) => {
@@ -202,6 +391,22 @@ app.post("/v1/projects/:projectId/collection-specs/:specId/runs", async (req, re
 });
 
 const questionInput = z.object({ question: z.string().min(3).max(8000), filters: z.record(z.string(), z.unknown()).default({}) });
+app.get("/v1/projects/:projectId/questions", async (req, res) => {
+  const questions = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT rq.id, rq.question_text, rq.status, rq.created_at, rq.answered_at,
+            ga.id AS answer_id, ga.answer_text, ga.model_ref, ga.confidence
+     FROM research.research_questions rq
+     LEFT JOIN LATERAL (
+       SELECT id, answer_text, model_ref, confidence
+       FROM research.generated_answers
+       WHERE question_id = rq.id
+       ORDER BY answer_version DESC LIMIT 1
+     ) ga ON true
+     WHERE rq.project_id = $1
+     ORDER BY rq.created_at DESC LIMIT 100`, [req.params.projectId]));
+  res.json({ questions });
+});
+
 app.post("/v1/projects/:projectId/questions", async (req, res) => {
   const input = questionInput.parse(req.body);
   const questionId = randomUUID();
@@ -212,7 +417,7 @@ app.post("/v1/projects/:projectId/questions", async (req, res) => {
       `INSERT INTO research.research_questions
         (id, workspace_id, project_id, question_text, asked_by, filters)
        VALUES ($1, $2, $3, $4, $5, $6)`,
-      [questionId, req.workspaceId, req.params.projectId, input.question, req.identity!.subject, input.filters]);
+      [questionId, req.workspaceId, req.params.projectId, input.question, requestPrincipal(req), input.filters]);
   });
   try {
     await publishCommand({
@@ -260,7 +465,10 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     return;
   }
   const statusCode = typeof error === "object" && error && "statusCode" in error
-    ? Number((error as { statusCode: unknown }).statusCode) : 500;
+    ? Number((error as { statusCode: unknown }).statusCode)
+    : typeof error === "object" && error && "code" in error && (error as { code: unknown }).code === "23505"
+      ? 409
+      : 500;
   console.error("[research-api] request failed", error);
   res.status(statusCode).json({ error: error instanceof Error ? error.message : "internal_error" });
 });

@@ -23,6 +23,10 @@ export function extractBearer(value: string | undefined): string | null {
   return match?.[1] ?? null;
 }
 
+export function principalSubject(identity: { subject: string; issuer: string }): string {
+  return `${identity.issuer}#${identity.subject}`;
+}
+
 export async function authenticate(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const token = extractBearer(req.header("authorization"));

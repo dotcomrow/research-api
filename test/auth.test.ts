@@ -7,7 +7,7 @@ process.env.DB_PASSWORD = "test";
 process.env.KAFKA_BROKERS = "localhost:9092";
 process.env.OIDC_ISSUERS = "https://auth.example.test/realms/test";
 
-const { extractBearer } = await import("../src/auth.js");
+const { extractBearer, principalSubject } = await import("../src/auth.js");
 
 test("extractBearer accepts one bearer token", () => {
   assert.equal(extractBearer("Bearer abc.def.ghi"), "abc.def.ghi");
@@ -18,4 +18,11 @@ test("extractBearer rejects missing and malformed values", () => {
   assert.equal(extractBearer(undefined), null);
   assert.equal(extractBearer("Basic abc"), null);
   assert.equal(extractBearer("Bearer a b"), null);
+});
+
+test("principalSubject scopes an identity by its token issuer", () => {
+  assert.equal(
+    principalSubject({ issuer: "https://auth.example.test/realms/internal", subject: "user-123" }),
+    "https://auth.example.test/realms/internal#user-123"
+  );
 });

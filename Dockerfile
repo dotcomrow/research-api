@@ -11,7 +11,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-COPY --from=build /app/dist/src ./dist
+COPY --from=build /app/dist ./dist
 USER 1000:1000
 EXPOSE 8080
 CMD ["node", "dist/server.js"]
