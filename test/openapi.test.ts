@@ -1,0 +1,29 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+process.env.DB_HOST ??= "database.test";
+process.env.DB_USER ??= "research";
+process.env.DB_PASSWORD ??= "test";
+process.env.KAFKA_BROKERS ??= "kafka.test:9092";
+process.env.OIDC_ISSUERS ??= "https://issuer.test";
+
+const { openApiSpec } = await import("../src/openapi.js");
+
+test("every HTTP operation has a stable unique operationId", () => {
+  const operationIds: string[] = [];
+  for (const methods of Object.values(openApiSpec.paths)) {
+    for (const operation of Object.values(methods)) {
+      assert.equal(typeof operation.operationId, "string");
+      assert.ok(operation.operationId.length > 0);
+      operationIds.push(operation.operationId);
+    }
+  }
+  assert.equal(new Set(operationIds).size, operationIds.length);
+});
+
+test("workspace and project operations retain the action names used by the MFE", () => {
+  assert.equal(openApiSpec.paths["/v1/workspaces"].get.operationId, "listWorkspaces");
+  assert.equal(openApiSpec.paths["/v1/workspaces"].post.operationId, "createWorkspace");
+  assert.equal(openApiSpec.paths["/v1/projects"].get.operationId, "listProjects");
+  assert.equal(openApiSpec.paths["/v1/projects"].post.operationId, "createProject");
+});
