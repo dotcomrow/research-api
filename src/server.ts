@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
 import { z, ZodError } from "zod";
@@ -138,9 +138,348 @@ app.get("/v1/projects/:projectId", async (req, res) => {
 app.get("/v1/source-types", async (req, res) => {
   const sourceTypes = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT source_type_key, category, name, auth_type, enabled_by_default, capabilities, policy,
-            source_type_key IN ('manual-note','public-web','public-api','rss-atom') AS connector_available
+            source_type_key IN ('manual-note','public-web','public-api','rss-atom','apple-app-store','hacker-news') AS connector_available
      FROM research.source_types ORDER BY category, name`));
   res.json({ sourceTypes });
+});
+
+type InvestigationRecipeStep = {
+  step_key: string;
+  name: string;
+  source_type_key: string;
+  requires_target_uri?: boolean;
+  query_definition?: Record<string, unknown>;
+};
+
+function safeKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36) || "research";
+}
+
+app.get("/v1/investigation-recipes", async (req, res) => {
+  const recipes = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT recipe_key, version, domain_pack_key, name, description, target_kinds, definition
+     FROM research.investigation_recipes WHERE status = 'active'
+     ORDER BY CASE WHEN recipe_key = 'product-landscape' THEN 0 ELSE 1 END, name`));
+  res.json({ recipes });
+});
+
+app.get("/v1/projects/:projectId/investigations", async (req, res) => {
+  const investigations = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT i.id, i.parent_investigation_id, i.target_kind, i.target_id, i.target_name,
+            i.target_uri, i.status, i.depth, i.max_depth, i.budget, i.context,
+            i.recipe_key, i.recipe_version, ir.name AS recipe_name,
+            i.requested_by, i.started_at, i.completed_at, i.created_at, i.updated_at,
+            COALESCE(jsonb_agg(jsonb_build_object(
+              'id', s.id, 'step_key', s.step_key, 'name', s.name,
+              'source_type_key', s.source_type_key, 'status', s.status,
+              'step_order', s.step_order, 'required', s.required,
+              'collection_spec_id', cs.id, 'task_name', cs.name,
+              'latest_run_status', latest.status,
+              'latest_artifacts_created', latest.artifacts_created,
+              'error_summary', COALESCE(s.error_summary, latest.error_summary)
+            ) ORDER BY s.step_order) FILTER (WHERE s.id IS NOT NULL), '[]'::jsonb) AS steps
+     FROM research.investigations i
+     JOIN research.investigation_recipes ir
+       ON ir.recipe_key = i.recipe_key AND ir.version = i.recipe_version
+     LEFT JOIN research.investigation_steps s ON s.investigation_id = i.id
+     LEFT JOIN research.investigation_task_links itl ON itl.investigation_step_id = s.id
+     LEFT JOIN research.collection_specs cs ON cs.id = itl.collection_spec_id
+     LEFT JOIN LATERAL (
+       SELECT cr.status, cr.artifacts_created, cr.error_summary
+       FROM research.collection_runs cr WHERE cr.collection_spec_id = cs.id
+       ORDER BY cr.requested_at DESC LIMIT 1
+     ) latest ON true
+     WHERE i.project_id = $1
+     GROUP BY i.id, ir.name
+     ORDER BY i.created_at DESC`, [req.params.projectId]));
+  res.json({ investigations });
+});
+
+const investigationInput = z.object({
+  recipeKey: z.string().min(1).default("product-landscape"),
+  recipeVersion: z.string().min(1).default("1.0.0"),
+  targetKind: z.enum(["entity", "finding", "observation", "artifact", "topic"]).default("topic"),
+  targetId: z.string().uuid().optional(),
+  targetName: z.string().min(2).max(300),
+  targetUri: z.string().url().max(2000).optional(),
+  parentInvestigationId: z.string().uuid().optional(),
+  maxDepth: z.number().int().min(0).max(10).default(2),
+  runNow: z.boolean().default(true),
+  context: z.record(z.string(), z.unknown()).default({})
+});
+
+app.post("/v1/projects/:projectId/investigations", async (req, res) => {
+  const input = investigationInput.parse(req.body);
+  const investigationId = randomUUID();
+  const suffix = investigationId.replace(/-/g, "").slice(0, 10);
+  const created = await withWorkspace(req.workspaceId!, async (client) => {
+    const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
+    if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
+    const recipeResult = await client.query(
+      `SELECT recipe_key, version, definition, target_kinds
+       FROM research.investigation_recipes
+       WHERE recipe_key = $1 AND version = $2 AND status = 'active'`,
+      [input.recipeKey, input.recipeVersion]);
+    if (recipeResult.rowCount !== 1) throw Object.assign(new Error("investigation_recipe_not_found"), { statusCode: 404 });
+    const recipe = recipeResult.rows[0] as { recipe_key: string; version: string; definition: { steps?: InvestigationRecipeStep[] }; target_kinds: string[] };
+    if (!recipe.target_kinds.includes(input.targetKind)) throw Object.assign(new Error("target_kind_not_supported_by_recipe"), { statusCode: 400 });
+    let depth = 0;
+    if (input.parentInvestigationId) {
+      const parent = await client.query(
+        "SELECT depth, max_depth FROM research.investigations WHERE id = $1 AND project_id = $2",
+        [input.parentInvestigationId, req.params.projectId]);
+      if (parent.rowCount !== 1) throw Object.assign(new Error("parent_investigation_not_found"), { statusCode: 404 });
+      depth = Number(parent.rows[0]!.depth) + 1;
+      if (depth > Number(parent.rows[0]!.max_depth)) throw Object.assign(new Error("investigation_depth_limit_reached"), { statusCode: 409 });
+    }
+    const recipeSteps = Array.isArray(recipe.definition.steps) ? recipe.definition.steps : [];
+    const steps = recipeSteps
+      .filter((step) => !(step.requires_target_uri && !input.targetUri))
+      .slice(0, 8);
+    if (steps.length === 0) throw Object.assign(new Error("investigation_recipe_has_no_applicable_steps"), { statusCode: 400 });
+    await client.query(
+      `INSERT INTO research.investigations
+        (id, workspace_id, project_id, recipe_key, recipe_version, parent_investigation_id,
+         target_kind, target_id, target_name, target_uri, status, depth, max_depth,
+         context, requested_by, idempotency_key, started_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+         CASE WHEN $11 = 'running' THEN now() ELSE NULL END)`,
+      [investigationId, req.workspaceId, req.params.projectId, recipe.recipe_key, recipe.version,
+       input.parentInvestigationId ?? null, input.targetKind, input.targetId ?? null,
+       input.targetName, input.targetUri ?? null, input.runNow ? "running" : "planned",
+       depth, input.maxDepth, input.context, requestPrincipal(req), `manual:${investigationId}`]);
+    const spawned: Array<{ stepId: string; collectionSpecId: string; name: string }> = [];
+    for (const [index, step] of steps.entries()) {
+      const stepId = randomUUID();
+      const stepKey = safeKey(step.step_key);
+      const connectionKey = `inv-${suffix}-${stepKey}`.slice(0, 63);
+      const queryKey = `inv-${suffix}-${stepKey}`.slice(0, 63);
+      const queryDefinition = {
+        ...(step.query_definition ?? {}),
+        target_name: input.targetName,
+        target_uri: input.targetUri,
+        target_kind: input.targetKind,
+        target_id: input.targetId,
+        investigation_id: investigationId,
+        country: "us",
+        limit: 20,
+        review_limit: 25
+      };
+      const connection = await client.query(
+        `INSERT INTO research.source_connections
+          (workspace_id, source_type_key, connection_key, name, status, configuration)
+         VALUES ($1,$2,$3,$4,'configured',$5) RETURNING id`,
+        [req.workspaceId, step.source_type_key, connectionKey, `${step.name}: ${input.targetName}`,
+         input.targetUri ? { url: input.targetUri } : {}]);
+      const query = await client.query(
+        `INSERT INTO research.search_queries
+          (project_id, query_key, name, query_text, query_definition)
+         VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+        [req.params.projectId, queryKey, `${step.name}: ${input.targetName}`, input.targetName, queryDefinition]);
+      const spec = await client.query(
+        `INSERT INTO research.collection_specs
+          (project_id, source_connection_id, search_query_id, spec_key, name,
+           schedule_type, schedule_expression, schedule_timezone, next_run_at)
+         VALUES ($1,$2,$3,$4,$5,'manual',NULL,'UTC',NULL) RETURNING id, name`,
+        [req.params.projectId, connection.rows[0]!.id, query.rows[0]!.id, queryKey,
+         `${step.name}: ${input.targetName}`]);
+      await client.query(
+        `INSERT INTO research.investigation_steps
+          (id, investigation_id, step_key, name, source_type_key, status, step_order, query_definition)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [stepId, investigationId, stepKey, step.name, step.source_type_key,
+         input.runNow ? "queued" : "planned", index, queryDefinition]);
+      await client.query(
+        `INSERT INTO research.investigation_task_links (investigation_step_id, collection_spec_id)
+         VALUES ($1,$2)`, [stepId, spec.rows[0]!.id]);
+      spawned.push({ stepId, collectionSpecId: spec.rows[0]!.id as string, name: spec.rows[0]!.name as string });
+    }
+    return spawned;
+  });
+
+  const queueErrors: string[] = [];
+  if (input.runNow) {
+    for (const task of created) {
+      try {
+        await publishCommand({
+          topic: "research.collection.commands.v1",
+          eventType: "research.collection.requested",
+          workspaceId: req.workspaceId!,
+          projectId: req.params.projectId,
+          idempotencyKey: `investigation:${investigationId}:${task.collectionSpecId}`,
+          payload: {
+            collection_spec_id: task.collectionSpecId,
+            investigation_id: investigationId,
+            investigation_step_id: task.stepId,
+            requested_by: requestPrincipal(req)
+          }
+        });
+      } catch (error) {
+        queueErrors.push(`${task.name}: ${error instanceof Error ? error.message : "queue failed"}`);
+      }
+    }
+  }
+  if (queueErrors.length > 0) {
+    await withWorkspace(req.workspaceId!, (client) => client.query(
+      `UPDATE research.investigations SET status = 'partial', context = context || $2::jsonb, updated_at = now()
+       WHERE id = $1`, [investigationId, JSON.stringify({ queue_errors: queueErrors })]));
+  }
+  res.status(201).json({ investigationId, status: queueErrors.length > 0 ? "partial" : input.runNow ? "running" : "planned", tasks: created, queueErrors });
+});
+
+const continuousSourceKeys = ["apple-app-store", "hacker-news", "public-web"] as const;
+const programInput = z.object({
+  programKey: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
+  name: z.string().min(2).max(160),
+  description: z.string().max(4000).optional(),
+  seedTerms: z.array(z.string().min(2).max(300)).min(1).max(50),
+  seedUrls: z.array(z.string().url().max(2000)).max(50).default([]),
+  sources: z.array(z.enum(continuousSourceKeys)).min(1),
+  scanInterval: z.string().regex(/^\d+(s|m|h|d)$/i).default("1d"),
+  followLinks: z.boolean().default(true),
+  maxDepth: z.number().int().min(0).max(10).default(2),
+  maxLinksPerPage: z.number().int().min(1).max(200).default(40),
+  maxPagesPerCycle: z.number().int().min(1).max(1000).default(100),
+  startNow: z.boolean().default(true)
+});
+
+app.get("/v1/projects/:projectId/programs", async (req, res) => {
+  const programs = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT * FROM research.research_program_status
+     WHERE project_id = $1 ORDER BY updated_at DESC`, [req.params.projectId]));
+  res.json({ programs });
+});
+
+app.post("/v1/projects/:projectId/programs", async (req, res) => {
+  const input = programInput.parse(req.body);
+  const programId = randomUUID();
+  const status = input.startNow ? "active" : "draft";
+  const created = await withWorkspace(req.workspaceId!, async (client) => {
+    const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
+    if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
+    await client.query(
+      `INSERT INTO research.research_programs
+        (id, workspace_id, project_id, program_key, name, description, status,
+         seed_terms, seed_urls, discovery_policy, revisit_policy, budget, created_by, started_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+         CASE WHEN $7 = 'active' THEN now() ELSE NULL END)`,
+      [programId, req.workspaceId, req.params.projectId, input.programKey, input.name,
+       input.description ?? null, status, input.seedTerms, input.seedUrls,
+       { follow_links: input.followLinks, max_depth: input.maxDepth, max_links_per_page: input.maxLinksPerPage },
+       { broad_interval: input.scanInterval, candidate_interval: "1d", opportunity_interval: "2h" },
+       { max_pages_per_cycle: input.maxPagesPerCycle, max_artifacts_per_day: 10000, max_ai_tokens_per_day: 1000000 },
+       requestPrincipal(req)]);
+    const tasks: Array<{ collectionSpecId: string; sourceTypeKey: string; seedValue: string }> = [];
+    for (const sourceTypeKey of [...new Set(input.sources)]) {
+      const sourceId = randomUUID();
+      await client.query(
+        `INSERT INTO research.research_program_sources
+          (id, program_id, source_type_key, status, scan_interval, configuration, next_scan_at)
+         VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $4 = 'active' THEN now() ELSE NULL END)`,
+        [sourceId, programId, sourceTypeKey, input.startNow ? "active" : "paused", input.scanInterval,
+         { follow_links: input.followLinks, max_depth: input.maxDepth, max_links_per_page: input.maxLinksPerPage }]);
+      const seeds = sourceTypeKey === "public-web" ? input.seedUrls : input.seedTerms;
+      for (const [seedIndex, seedValue] of seeds.entries()) {
+        const taskSuffix = `${sourceTypeKey}-${seedIndex}-${programId.replace(/-/g, "").slice(0, 8)}`;
+        const taskKey = safeKey(taskSuffix).slice(0, 63);
+        const connection = await client.query(
+          `INSERT INTO research.source_connections
+            (workspace_id, source_type_key, connection_key, name, status, configuration)
+           VALUES ($1,$2,$3,$4,'configured',$5) RETURNING id`,
+          [req.workspaceId, sourceTypeKey, taskKey, `${input.name}: ${seedValue}`,
+           { program_id: programId, program_source_id: sourceId, url: sourceTypeKey === "public-web" ? seedValue : undefined }]);
+        const query = await client.query(
+          `INSERT INTO research.search_queries
+            (project_id, query_key, name, query_text, query_definition)
+           VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+          [req.params.projectId, taskKey, `${sourceTypeKey}: ${seedValue}`, seedValue,
+           { target_name: seedValue, urls: sourceTypeKey === "public-web" ? [seedValue] : undefined,
+             program_id: programId, program_source_id: sourceId, continuous: true, country: "us", limit: 50, review_limit: 100 }]);
+        const spec = await client.query(
+          `INSERT INTO research.collection_specs
+            (project_id, source_connection_id, search_query_id, spec_key, name, status,
+             schedule_type, schedule_expression, schedule_timezone, next_run_at,
+             cursor_policy, capture_policy)
+           VALUES ($1,$2,$3,$4,$5,$6,'interval',$7,'UTC',
+             CASE WHEN $6 = 'active' THEN now() ELSE NULL END,
+             '{"mode":"incremental","persist_watermark":true}'::jsonb,
+             '{"preserve_original":true,"deduplicate_by_hash":true}'::jsonb)
+           RETURNING id`,
+          [req.params.projectId, connection.rows[0]!.id, query.rows[0]!.id, taskKey,
+           `${sourceTypeKey}: ${seedValue}`, input.startNow ? "active" : "paused", input.scanInterval]);
+        await client.query(
+          `INSERT INTO research.research_program_tasks
+            (program_id, program_source_id, collection_spec_id, seed_kind, seed_value)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [programId, sourceId, spec.rows[0]!.id, sourceTypeKey === "public-web" ? "url" : "term", seedValue]);
+        tasks.push({ collectionSpecId: spec.rows[0]!.id as string, sourceTypeKey, seedValue });
+        if (sourceTypeKey === "public-web") {
+          await client.query(
+            `INSERT INTO research.discovery_frontier
+              (workspace_id, project_id, program_id, program_source_id, collection_spec_id,
+               source_connection_id, canonical_url, url_sha256, depth, status, discovered_from)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,'discovered','seed')
+             ON CONFLICT (program_id, url_sha256) DO NOTHING`,
+            [req.workspaceId, req.params.projectId, programId, sourceId, spec.rows[0]!.id,
+             connection.rows[0]!.id, seedValue, createHash("sha256").update(seedValue).digest("hex")]);
+        }
+      }
+    }
+    return tasks;
+  });
+  res.status(201).json({ programId, status, taskCount: created.length, tasks: created });
+});
+
+const programUpdateInput = z.object({ status: z.enum(["active", "paused", "stopped"]) });
+app.patch("/v1/projects/:projectId/programs/:programId", async (req, res) => {
+  const input = programUpdateInput.parse(req.body);
+  const program = await withWorkspace(req.workspaceId!, async (client) => {
+    const updated = await client.query(
+      `UPDATE research.research_programs SET status = $3,
+         started_at = CASE WHEN $3 = 'active' THEN COALESCE(started_at, now()) ELSE started_at END,
+         paused_at = CASE WHEN $3 = 'paused' THEN now() ELSE paused_at END,
+         stopped_at = CASE WHEN $3 = 'stopped' THEN now() ELSE stopped_at END,
+         updated_at = now()
+       WHERE id = $1 AND project_id = $2 RETURNING *`,
+      [req.params.programId, req.params.projectId, input.status]);
+    if (updated.rowCount !== 1) return null;
+    const taskStatus = input.status === "active" ? "active" : "paused";
+    await client.query(
+      `UPDATE research.collection_specs cs SET status = $2,
+         next_run_at = CASE WHEN $2 = 'active' THEN now() ELSE NULL END, updated_at = now()
+       FROM research.research_program_tasks pt
+       WHERE pt.collection_spec_id = cs.id AND pt.program_id = $1`,
+      [req.params.programId, taskStatus]);
+    await client.query(
+      `UPDATE research.research_program_sources SET status = $2,
+         next_scan_at = CASE WHEN $2 = 'active' THEN now() ELSE NULL END, updated_at = now()
+       WHERE program_id = $1`, [req.params.programId, input.status === "active" ? "active" : "paused"]);
+    if (input.status === "stopped") {
+      await client.query(
+        `UPDATE research.discovery_frontier SET status = 'stopped', updated_at = now()
+         WHERE program_id = $1 AND status IN ('discovered','queued','retry')`, [req.params.programId]);
+    } else if (input.status === "active") {
+      await client.query(
+        `UPDATE research.discovery_frontier SET status = 'discovered', next_fetch_at = now(), updated_at = now()
+         WHERE program_id = $1 AND status = 'stopped'`, [req.params.programId]);
+    }
+    return updated.rows[0];
+  });
+  if (!program) return res.status(404).json({ error: "research_program_not_found" });
+  res.json({ program });
+});
+
+app.get("/v1/projects/:projectId/programs/:programId/frontier", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(500).default(100).parse(req.query.limit);
+  const frontier = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT id, parent_frontier_id, canonical_url, depth, priority, status, attempts,
+            last_http_status, last_content_sha256, last_fetched_at, next_fetch_at,
+            discovered_from, metadata, error_summary, created_at, updated_at
+     FROM research.discovery_frontier
+     WHERE project_id = $1 AND program_id = $2
+     ORDER BY priority DESC, next_fetch_at, created_at DESC LIMIT $3`,
+    [req.params.projectId, req.params.programId, limit]));
+  res.json({ frontier });
 });
 
 const sourceInput = z.object({
@@ -295,11 +634,16 @@ app.get("/v1/projects/:projectId/artifacts", async (req, res) => {
   const artifacts = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT a.id, a.title, a.canonical_url, a.media_type, a.published_at, a.captured_at,
             a.content_bytes, a.storage_profile, sc.source_type_key, sc.name AS source_name,
+            parent_investigation.id AS investigation_id,
             analysis.summary_text, analysis.result AS analysis_result,
             analysis.confidence, analysis.model_ref,
             processing.status AS processing_status, processing.error_summary AS processing_error
      FROM research.artifacts a
      JOIN research.source_connections sc ON sc.id = a.source_connection_id
+     LEFT JOIN research.collection_runs artifact_run ON artifact_run.id = a.collection_run_id
+     LEFT JOIN research.investigation_task_links artifact_link ON artifact_link.collection_spec_id = artifact_run.collection_spec_id
+     LEFT JOIN research.investigation_steps parent_step ON parent_step.id = artifact_link.investigation_step_id
+     LEFT JOIN research.investigations parent_investigation ON parent_investigation.id = parent_step.investigation_id
      LEFT JOIN LATERAL (
        SELECT aa.summary_text, aa.result, aa.confidence, aa.model_ref
        FROM research.artifact_analyses aa WHERE aa.artifact_id = a.id

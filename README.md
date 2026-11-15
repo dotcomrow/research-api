@@ -32,6 +32,18 @@ runs, artifacts and analyses, observations, processing failures, and question
 history. Mutations remain narrow: project creation, source/task creation, task
 schedule/status updates, run-now, and evidence-grounded questions.
 
+The API also exposes reusable investigation recipes. Creating an investigation
+around any entity, finding, observation, artifact, or topic materializes bounded
+child collection tasks, records their lineage, and can queue them immediately.
+This is the generic expansion mechanism used by the initial product and
+competitor research workflow.
+
+Continuous research programs can be created, listed, paused, resumed, and
+stopped through the same API. A program materializes recurring collection tasks
+for its selected sources and exposes its durable URL frontier for operational
+visibility. The program model is source-neutral; Apple App Store and Hacker News
+are the first structured sources, while public-web seeds can expand by links.
+
 ## Validate
 
 ```sh

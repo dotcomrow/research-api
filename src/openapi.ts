@@ -24,6 +24,21 @@ export const openApiSpec = {
     },
     "/v1/projects/{projectId}": { get: { operationId: "getProject", summary: "Get a project and live counts", responses: { "200": { description: "Project" } } } },
     "/v1/source-types": { get: { operationId: "listSourceTypes", summary: "List source types", responses: { "200": { description: "Source types" } } } },
+    "/v1/investigation-recipes": { get: { operationId: "listInvestigationRecipes", summary: "List reusable research expansion recipes", responses: { "200": { description: "Recipes" } } } },
+    "/v1/projects/{projectId}/investigations": {
+      get: { operationId: "listInvestigations", summary: "List recursive investigations and their child tasks", responses: { "200": { description: "Investigations" } } },
+      post: { operationId: "createInvestigation", summary: "Expand research around an entity, finding, artifact, observation, or topic", responses: { "201": { description: "Investigation created" } } }
+    },
+    "/v1/projects/{projectId}/programs": {
+      get: { operationId: "listResearchPrograms", summary: "List continuous research programs and coverage", responses: { "200": { description: "Programs" } } },
+      post: { operationId: "createResearchProgram", summary: "Create an always-on source scanning program", responses: { "201": { description: "Program created" } } }
+    },
+    "/v1/projects/{projectId}/programs/{programId}": {
+      patch: { operationId: "updateResearchProgram", summary: "Start, pause, resume, or stop a continuous program", responses: { "200": { description: "Program updated" } } }
+    },
+    "/v1/projects/{projectId}/programs/{programId}/frontier": {
+      get: { operationId: "listDiscoveryFrontier", summary: "Inspect discovered URLs and revisit state", responses: { "200": { description: "Frontier" } } }
+    },
     "/v1/projects/{projectId}/opportunities": { get: { operationId: "listOpportunities", summary: "Opportunity feed", responses: { "200": { description: "Findings" } } } },
     "/v1/projects/{projectId}/concepts": { get: { operationId: "listConcepts", summary: "Concept popularity", responses: { "200": { description: "Concepts" } } } },
     "/v1/projects/{projectId}/sources": {
