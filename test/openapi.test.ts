@@ -27,3 +27,13 @@ test("workspace and project operations retain the action names used by the MFE",
   assert.equal(openApiSpec.paths["/v1/projects"].get.operationId, "listProjects");
   assert.equal(openApiSpec.paths["/v1/projects"].post.operationId, "createProject");
 });
+
+test("investigation and continuous-research operations retain the action names used by the MFE", () => {
+  assert.equal(openApiSpec.paths["/v1/investigation-recipes"].get.operationId, "listInvestigationRecipes");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/investigations"].get.operationId, "listInvestigations");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/investigations"].post.operationId, "createInvestigation");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs"].get.operationId, "listResearchPrograms");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs"].post.operationId, "createResearchProgram");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}"].patch.operationId, "updateResearchProgram");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}/frontier"].get.operationId, "listDiscoveryFrontier");
+});
