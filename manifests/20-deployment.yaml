@@ -49,12 +49,3 @@ spec:
           startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 30 }
           readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 10, timeoutSeconds: 3 }
           livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 20, timeoutSeconds: 3 }
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: research-api
-  namespace: research
-spec:
-  minAvailable: 1
-  selector: { matchLabels: { app.kubernetes.io/name: research-api } }
