@@ -27,6 +27,7 @@ export async function publishCommand(input: {
   eventType: string;
   workspaceId: string;
   projectId?: string;
+  actorPrincipalId: string;
   idempotencyKey: string;
   payload: Record<string, unknown>;
 }): Promise<string> {
@@ -34,10 +35,11 @@ export async function publishCommand(input: {
   const event = {
     event_id: eventId,
     event_type: input.eventType,
-    schema_version: "1.0.0",
+    schema_version: "1.1.0",
     occurred_at: new Date().toISOString(),
     workspace_id: input.workspaceId,
     project_id: input.projectId ?? null,
+    actor_principal_id: input.actorPrincipalId,
     domain_pack_key: "core",
     domain_pack_version: "1.0.0",
     correlation_id: eventId,

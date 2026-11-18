@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
+import type { PoolClient } from "pg";
 import { z, ZodError } from "zod";
-import { authenticate, principalSubject, requireWorkspace } from "./auth.js";
+import { authenticate, extractBearer, principalSubject, requireWorkspace } from "./auth.js";
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
 import { disconnectKafka, publishCommand } from "./kafka.js";
+import { provisionOpenWebUiUser } from "./openwebui.js";
 import { openApiSpec } from "./openapi.js";
 
 const app = express();
@@ -30,6 +32,80 @@ function requestPrincipal(req: Request): string {
   return principalSubject(req.identity);
 }
 
+function claimString(req: Request, key: string): string | null {
+  const value = req.identity?.claims[key];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+app.use("/v1", async (req: Request, _res: Response, next: NextFunction) => {
+  const requestStartedAt = Date.now();
+  const requestId = req.header("x-request-id")?.trim() || randomUUID();
+  _res.setHeader("x-request-id", requestId);
+  const principalId = requestPrincipal(req);
+  const identity = req.identity!;
+  const result = await pool.query<{ openwebui_user_id: string | null }>(
+    `INSERT INTO research.principals
+      (principal_id, subject_type, issuer, subject, email, display_name, preferred_username, attributes)
+     VALUES ($1, 'user', $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (principal_id) DO UPDATE SET
+       email = EXCLUDED.email,
+       display_name = EXCLUDED.display_name,
+       preferred_username = EXCLUDED.preferred_username,
+       attributes = research.principals.attributes || EXCLUDED.attributes,
+       last_seen_at = now()
+     RETURNING openwebui_user_id`,
+    [principalId, identity.issuer, identity.subject, claimString(req, "email"), claimString(req, "name"),
+     claimString(req, "preferred_username"), { authorized_party: claimString(req, "azp") }]
+  );
+  let openWebUiUserId = result.rows[0]?.openwebui_user_id ?? null;
+  const mutation = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
+  if (mutation && config.OPENWEBUI_IDENTITY_ENABLED && !openWebUiUserId) {
+    const subjectToken = extractBearer(req.header("authorization"));
+    if (!subjectToken) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
+    const provisioned = await provisionOpenWebUiUser(subjectToken, identity.subject);
+    openWebUiUserId = provisioned.userId;
+    await pool.query(
+      `UPDATE research.principals SET openwebui_user_id = $2, last_seen_at = now()
+       WHERE principal_id = $1`,
+      [principalId, openWebUiUserId]
+    );
+  }
+  if (openWebUiUserId) req.openWebUiIdentity = { userId: openWebUiUserId };
+  _res.on("finish", () => {
+    console.info("[research-api] authenticated request", JSON.stringify({
+      request_id: requestId,
+      actor_principal_id: principalId,
+      openwebui_user_id: openWebUiUserId,
+      method: req.method,
+      path: req.path,
+      status: _res.statusCode,
+      duration_ms: Date.now() - requestStartedAt
+    }));
+  });
+  next();
+});
+
+async function recordAction(client: PoolClient, req: Request, input: {
+  workspaceId?: string;
+  actionKey: string;
+  resourceType: string;
+  resourceId?: string;
+  projectId?: string;
+  correlationId?: string;
+  status?: "requested" | "running" | "succeeded" | "partial" | "failed" | "cancelled";
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  await client.query(
+    `INSERT INTO research.action_audit
+      (workspace_id, project_id, actor_principal_id, action_key, resource_type,
+       resource_id, correlation_id, status, metadata)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [input.workspaceId ?? req.workspaceId, input.projectId ?? null, requestPrincipal(req), input.actionKey,
+     input.resourceType, input.resourceId ?? null, input.correlationId ?? null,
+     input.status ?? "succeeded", input.metadata ?? {}]
+  );
+}
+
 const workspaceInput = z.object({
   workspaceKey: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
   name: z.string().min(2).max(160)
@@ -49,6 +125,12 @@ app.post("/v1/workspaces", async (req, res) => {
         (workspace_id, subject_type, subject_id, workspace_role, status)
        VALUES ($1, 'user', $2, 'owner', 'active')`,
       [workspaceId, requestPrincipal(req)]);
+    await recordAction(client, req, {
+      workspaceId,
+      actionKey: "workspace.create",
+      resourceType: "workspace",
+      resourceId: workspaceId
+    });
     return workspace;
   });
   res.status(201).json({ workspace: record });
@@ -113,6 +195,12 @@ app.post("/v1/projects", async (req, res) => {
         (project_id, domain_pack_key, domain_pack_version)
        VALUES ($1, $2, $3)`,
       [created!.id, input.domainPackKey, input.domainPackVersion]);
+    await recordAction(client, req, {
+      actionKey: "project.create",
+      resourceType: "project",
+      resourceId: String(created!.id),
+      projectId: String(created!.id)
+    });
     return created;
   });
   res.status(201).json({ project });
@@ -212,6 +300,7 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
   const input = investigationInput.parse(req.body);
   const investigationId = randomUUID();
   const suffix = investigationId.replace(/-/g, "").slice(0, 10);
+  const actorPrincipalId = requestPrincipal(req);
   const created = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
     if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
@@ -267,22 +356,22 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
       };
       const connection = await client.query(
         `INSERT INTO research.source_connections
-          (workspace_id, source_type_key, connection_key, name, status, configuration)
-         VALUES ($1,$2,$3,$4,'configured',$5) RETURNING id`,
+          (workspace_id, source_type_key, connection_key, name, status, configuration, created_by)
+         VALUES ($1,$2,$3,$4,'configured',$5,$6) RETURNING id`,
         [req.workspaceId, step.source_type_key, connectionKey, `${step.name}: ${input.targetName}`,
-         input.targetUri ? { url: input.targetUri } : {}]);
+         input.targetUri ? { url: input.targetUri } : {}, actorPrincipalId]);
       const query = await client.query(
         `INSERT INTO research.search_queries
-          (project_id, query_key, name, query_text, query_definition)
-         VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-        [req.params.projectId, queryKey, `${step.name}: ${input.targetName}`, input.targetName, queryDefinition]);
+          (project_id, query_key, name, query_text, query_definition, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [req.params.projectId, queryKey, `${step.name}: ${input.targetName}`, input.targetName, queryDefinition, actorPrincipalId]);
       const spec = await client.query(
         `INSERT INTO research.collection_specs
           (project_id, source_connection_id, search_query_id, spec_key, name,
-           schedule_type, schedule_expression, schedule_timezone, next_run_at)
-         VALUES ($1,$2,$3,$4,$5,'manual',NULL,'UTC',NULL) RETURNING id, name`,
+           schedule_type, schedule_expression, schedule_timezone, next_run_at, created_by)
+         VALUES ($1,$2,$3,$4,$5,'manual',NULL,'UTC',NULL,$6) RETURNING id, name`,
         [req.params.projectId, connection.rows[0]!.id, query.rows[0]!.id, queryKey,
-         `${step.name}: ${input.targetName}`]);
+         `${step.name}: ${input.targetName}`, actorPrincipalId]);
       await client.query(
         `INSERT INTO research.investigation_steps
           (id, investigation_id, step_key, name, source_type_key, status, step_order, query_definition)
@@ -294,6 +383,14 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
          VALUES ($1,$2)`, [stepId, spec.rows[0]!.id]);
       spawned.push({ stepId, collectionSpecId: spec.rows[0]!.id as string, name: spec.rows[0]!.name as string });
     }
+    await recordAction(client, req, {
+      actionKey: "investigation.create",
+      resourceType: "investigation",
+      resourceId: investigationId,
+      projectId: req.params.projectId,
+      status: input.runNow ? "requested" : "succeeded",
+      metadata: { recipe_key: input.recipeKey, target_kind: input.targetKind, task_count: spawned.length }
+    });
     return spawned;
   });
 
@@ -306,6 +403,7 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
           eventType: "research.collection.requested",
           workspaceId: req.workspaceId!,
           projectId: req.params.projectId,
+          actorPrincipalId,
           idempotencyKey: `investigation:${investigationId}:${task.collectionSpecId}`,
           payload: {
             collection_spec_id: task.collectionSpecId,
@@ -354,6 +452,7 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
   const input = programInput.parse(req.body);
   const programId = randomUUID();
   const status = input.startNow ? "active" : "draft";
+  const actorPrincipalId = requestPrincipal(req);
   const created = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
     if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
@@ -384,29 +483,32 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
         const taskKey = safeKey(taskSuffix).slice(0, 63);
         const connection = await client.query(
           `INSERT INTO research.source_connections
-            (workspace_id, source_type_key, connection_key, name, status, configuration)
-           VALUES ($1,$2,$3,$4,'configured',$5) RETURNING id`,
+            (workspace_id, source_type_key, connection_key, name, status, configuration, created_by)
+           VALUES ($1,$2,$3,$4,'configured',$5,$6) RETURNING id`,
           [req.workspaceId, sourceTypeKey, taskKey, `${input.name}: ${seedValue}`,
-           { program_id: programId, program_source_id: sourceId, url: sourceTypeKey === "public-web" ? seedValue : undefined }]);
+           { program_id: programId, program_source_id: sourceId, url: sourceTypeKey === "public-web" ? seedValue : undefined },
+           actorPrincipalId]);
         const query = await client.query(
           `INSERT INTO research.search_queries
-            (project_id, query_key, name, query_text, query_definition)
-           VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+            (project_id, query_key, name, query_text, query_definition, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
           [req.params.projectId, taskKey, `${sourceTypeKey}: ${seedValue}`, seedValue,
            { target_name: seedValue, urls: sourceTypeKey === "public-web" ? [seedValue] : undefined,
-             program_id: programId, program_source_id: sourceId, continuous: true, country: "us", limit: 50, review_limit: 100 }]);
+             program_id: programId, program_source_id: sourceId, continuous: true, country: "us", limit: 50, review_limit: 100 },
+           actorPrincipalId]);
         const spec = await client.query(
           `INSERT INTO research.collection_specs
             (project_id, source_connection_id, search_query_id, spec_key, name, status,
              schedule_type, schedule_expression, schedule_timezone, next_run_at,
-             cursor_policy, capture_policy)
+             cursor_policy, capture_policy, created_by)
            VALUES ($1,$2,$3,$4,$5,$6,'interval',$7,'UTC',
              CASE WHEN $6 = 'active' THEN now() ELSE NULL END,
              '{"mode":"incremental","persist_watermark":true}'::jsonb,
-             '{"preserve_original":true,"deduplicate_by_hash":true}'::jsonb)
+             '{"preserve_original":true,"deduplicate_by_hash":true}'::jsonb,$8)
            RETURNING id`,
           [req.params.projectId, connection.rows[0]!.id, query.rows[0]!.id, taskKey,
-           `${sourceTypeKey}: ${seedValue}`, input.startNow ? "active" : "paused", input.scanInterval]);
+           `${sourceTypeKey}: ${seedValue}`, input.startNow ? "active" : "paused", input.scanInterval,
+           actorPrincipalId]);
         await client.query(
           `INSERT INTO research.research_program_tasks
             (program_id, program_source_id, collection_spec_id, seed_kind, seed_value)
@@ -425,6 +527,14 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
         }
       }
     }
+    await recordAction(client, req, {
+      actionKey: "research_program.create",
+      resourceType: "research_program",
+      resourceId: programId,
+      projectId: req.params.projectId,
+      status: input.startNow ? "requested" : "succeeded",
+      metadata: { task_count: tasks.length, source_count: input.sources.length }
+    });
     return tasks;
   });
   res.status(201).json({ programId, status, taskCount: created.length, tasks: created });
@@ -463,6 +573,13 @@ app.patch("/v1/projects/:projectId/programs/:programId", async (req, res) => {
         `UPDATE research.discovery_frontier SET status = 'discovered', next_fetch_at = now(), updated_at = now()
          WHERE program_id = $1 AND status = 'stopped'`, [req.params.programId]);
     }
+    await recordAction(client, req, {
+      actionKey: "research_program.status.update",
+      resourceType: "research_program",
+      resourceId: req.params.programId,
+      projectId: req.params.projectId,
+      metadata: { status: input.status }
+    });
     return updated.rows[0];
   });
   if (!program) return res.status(404).json({ error: "research_program_not_found" });
@@ -498,30 +615,38 @@ const sourceInput = z.object({
 
 app.post("/v1/projects/:projectId/sources", async (req, res) => {
   const input = sourceInput.parse(req.body);
+  const actorPrincipalId = requestPrincipal(req);
   const result = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
     if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
     const [connection] = await rows<Record<string, unknown>>(client,
       `INSERT INTO research.source_connections
-        (workspace_id, source_type_key, connection_key, name, status, credential_ref, configuration)
-       VALUES ($1, $2, $3, $4, 'configured', $5, $6)
+        (workspace_id, source_type_key, connection_key, name, status, credential_ref, configuration, created_by)
+       VALUES ($1, $2, $3, $4, 'configured', $5, $6, $7)
        RETURNING id, source_type_key, connection_key, name, status`,
-      [req.workspaceId, input.sourceTypeKey, input.connectionKey, input.name, input.credentialRef ?? null, input.configuration]);
+      [req.workspaceId, input.sourceTypeKey, input.connectionKey, input.name, input.credentialRef ?? null, input.configuration, actorPrincipalId]);
     const [query] = await rows<Record<string, unknown>>(client,
       `INSERT INTO research.search_queries
-        (project_id, query_key, name, query_text, query_definition)
-       VALUES ($1, $2, $3, $4, $5)
+        (project_id, query_key, name, query_text, query_definition, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, query_key, name`,
-      [req.params.projectId, input.queryKey, `${input.name} query`, input.queryText ?? null, input.queryDefinition]);
+      [req.params.projectId, input.queryKey, `${input.name} query`, input.queryText ?? null, input.queryDefinition, actorPrincipalId]);
     const [spec] = await rows<Record<string, unknown>>(client,
       `INSERT INTO research.collection_specs
         (project_id, source_connection_id, search_query_id, spec_key, name,
-         schedule_type, schedule_expression, schedule_timezone, next_run_at)
+         schedule_type, schedule_expression, schedule_timezone, next_run_at, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-         CASE WHEN $6 = 'manual' THEN NULL ELSE now() END)
+         CASE WHEN $6 = 'manual' THEN NULL ELSE now() END, $9)
        RETURNING id, spec_key, name, status, schedule_type, schedule_expression, next_run_at`,
       [req.params.projectId, connection!.id, query!.id, input.queryKey, input.name,
-       input.scheduleType, input.scheduleExpression ?? null, input.scheduleTimezone]);
+       input.scheduleType, input.scheduleExpression ?? null, input.scheduleTimezone, actorPrincipalId]);
+    await recordAction(client, req, {
+      actionKey: "collection_source.create",
+      resourceType: "collection_spec",
+      resourceId: String(spec!.id),
+      projectId: req.params.projectId,
+      metadata: { source_type_key: input.sourceTypeKey, source_connection_id: connection!.id, search_query_id: query!.id }
+    });
     return { connection, query, collectionSpec: spec };
   });
   res.status(201).json(result);
@@ -608,6 +733,13 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
       `SELECT id AS task_id, spec_key, name, status, schedule_type, schedule_expression,
               schedule_timezone, next_run_at, updated_at
        FROM research.collection_specs WHERE id = $1`, [req.params.specId]);
+    await recordAction(client, req, {
+      actionKey: "collection_spec.update",
+      resourceType: "collection_spec",
+      resourceId: req.params.specId,
+      projectId: req.params.projectId,
+      metadata: { changed_fields: Object.keys(input) }
+    });
     return updated;
   });
   if (!task) return res.status(404).json({ error: "collection_spec_not_found" });
@@ -723,25 +855,37 @@ app.post("/v1/projects/:projectId/collection-specs/:specId/runs", async (req, re
   });
   if (!exists) return res.status(404).json({ error: "collection_spec_not_found" });
   const requestId = randomUUID();
-  await publishCommand({
+  const actorPrincipalId = requestPrincipal(req);
+  const correlationId = await publishCommand({
     topic: "research.collection.commands.v1",
     eventType: "research.collection.requested",
     workspaceId: req.workspaceId!,
     projectId: req.params.projectId,
+    actorPrincipalId,
     idempotencyKey: requestId,
-    payload: { collection_spec_id: req.params.specId, requested_by: req.identity!.subject }
+    payload: { collection_spec_id: req.params.specId, requested_by: actorPrincipalId }
   });
+  await withWorkspace(req.workspaceId!, (client) => recordAction(client, req, {
+    actionKey: "collection_run.request",
+    resourceType: "collection_spec",
+    resourceId: req.params.specId,
+    projectId: req.params.projectId,
+    correlationId,
+    status: "requested"
+  }));
   res.status(202).json({ requestId, status: "queued" });
 });
 
 const questionInput = z.object({ question: z.string().min(3).max(8000), filters: z.record(z.string(), z.unknown()).default({}) });
 app.get("/v1/projects/:projectId/questions", async (req, res) => {
   const questions = await withWorkspace(req.workspaceId!, (client) => rows(client,
-    `SELECT rq.id, rq.question_text, rq.status, rq.created_at, rq.answered_at,
-            ga.id AS answer_id, ga.answer_text, ga.model_ref, ga.confidence
+    `SELECT rq.id, rq.question_text, rq.asked_by, rq.status, rq.created_at, rq.answered_at,
+            rq.openwebui_user_id, rq.openwebui_chat_id,
+            ga.id AS answer_id, ga.answer_text, ga.model_ref, ga.confidence,
+            ga.generated_for
      FROM research.research_questions rq
      LEFT JOIN LATERAL (
-       SELECT id, answer_text, model_ref, confidence
+       SELECT id, answer_text, model_ref, confidence, generated_for
        FROM research.generated_answers
        WHERE question_id = rq.id
        ORDER BY answer_version DESC LIMIT 1
@@ -754,27 +898,47 @@ app.get("/v1/projects/:projectId/questions", async (req, res) => {
 app.post("/v1/projects/:projectId/questions", async (req, res) => {
   const input = questionInput.parse(req.body);
   const questionId = randomUUID();
+  const actorPrincipalId = requestPrincipal(req);
   await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT 1 FROM research.projects WHERE id = $1", [req.params.projectId]);
     if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
     await client.query(
       `INSERT INTO research.research_questions
-        (id, workspace_id, project_id, question_text, asked_by, filters)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [questionId, req.workspaceId, req.params.projectId, input.question, requestPrincipal(req), input.filters]);
+        (id, workspace_id, project_id, question_text, asked_by, filters, openwebui_user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [questionId, req.workspaceId, req.params.projectId, input.question, actorPrincipalId, input.filters,
+       req.openWebUiIdentity?.userId ?? null]);
   });
   try {
-    await publishCommand({
+    const correlationId = await publishCommand({
       topic: "research.question.commands.v1",
       eventType: "research.question.requested",
       workspaceId: req.workspaceId!,
       projectId: req.params.projectId,
+      actorPrincipalId,
       idempotencyKey: questionId,
       payload: { question_id: questionId }
     });
+    await withWorkspace(req.workspaceId!, (client) => recordAction(client, req, {
+      actionKey: "research_question.ask",
+      resourceType: "research_question",
+      resourceId: questionId,
+      projectId: req.params.projectId,
+      correlationId,
+      status: "requested",
+      metadata: { openwebui_user_id: req.openWebUiIdentity?.userId ?? null }
+    }));
   } catch (error) {
-    await withWorkspace(req.workspaceId!, (client) => client.query(
-      "UPDATE research.research_questions SET status = 'failed' WHERE id = $1", [questionId])).catch(() => undefined);
+    await withWorkspace(req.workspaceId!, async (client) => {
+      await client.query("UPDATE research.research_questions SET status = 'failed' WHERE id = $1", [questionId]);
+      await recordAction(client, req, {
+        actionKey: "research_question.ask",
+        resourceType: "research_question",
+        resourceId: questionId,
+        projectId: req.params.projectId,
+        status: "failed"
+      });
+    }).catch(() => undefined);
     throw error;
   }
   res.status(202).json({ questionId, status: "queued" });
@@ -783,11 +947,13 @@ app.post("/v1/projects/:projectId/questions", async (req, res) => {
 app.get("/v1/questions/:questionId", async (req, res) => {
   const result = await withWorkspace(req.workspaceId!, async (client) => {
     const [question] = await rows<Record<string, unknown>>(client,
-      `SELECT id, project_id, question_text, asked_by, status, filters, created_at, answered_at
+      `SELECT id, project_id, question_text, asked_by, status, filters, openwebui_user_id,
+              openwebui_chat_id, created_at, answered_at
        FROM research.research_questions WHERE id = $1`, [req.params.questionId]);
     if (!question) return null;
     const [answer] = await rows<Record<string, unknown>>(client,
-      `SELECT id, answer_version, answer_text, model_ref, confidence, status, created_at
+      `SELECT id, answer_version, answer_text, model_ref, confidence, status, generated_for,
+              openwebui_chat_id, created_at
        FROM research.generated_answers WHERE question_id = $1
        ORDER BY answer_version DESC LIMIT 1`, [req.params.questionId]);
     const citations = answer ? await rows(client,

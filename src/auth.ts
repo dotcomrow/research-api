@@ -6,6 +6,7 @@ declare global {
   namespace Express {
     interface Request {
       identity?: { subject: string; issuer: string; claims: JWTPayload };
+      openWebUiIdentity?: { userId: string };
       workspaceId?: string;
     }
   }
