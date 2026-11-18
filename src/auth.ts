@@ -28,6 +28,29 @@ export function principalSubject(identity: { subject: string; issuer: string }):
   return `${identity.issuer}#${identity.subject}`;
 }
 
+function addRoleValues(value: unknown, roles: Set<string>): void {
+  if (!Array.isArray(value)) return;
+  for (const entry of value) {
+    if (typeof entry === "string" && entry.trim()) roles.add(entry.trim().toLowerCase());
+  }
+}
+
+export function membershipRoles(claims: JWTPayload): Set<string> {
+  const roles = new Set<string>();
+  addRoleValues(claims.suncoast_roles, roles);
+  addRoleValues(claims.suncoastRoles, roles);
+  const suncoast = claims.suncoast;
+  if (suncoast && typeof suncoast === "object" && !Array.isArray(suncoast)) {
+    addRoleValues((suncoast as Record<string, unknown>).roles, roles);
+  }
+  return roles;
+}
+
+export function hasRequiredMembershipRole(claims: JWTPayload, requiredRole: string): boolean {
+  const normalized = requiredRole.trim().toLowerCase();
+  return !normalized || membershipRoles(claims).has(normalized);
+}
+
 export async function authenticate(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const token = extractBearer(req.header("authorization"));
@@ -48,6 +71,13 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
     const verified = await jwtVerify(token, jwks, options);
     if (!verified.payload.sub) {
       res.status(401).json({ error: "token_subject_missing" });
+      return;
+    }
+    if (!hasRequiredMembershipRole(verified.payload, config.requiredMembershipRole)) {
+      res.status(403).json({
+        error: "required_membership_role_missing",
+        required_role: config.REQUIRED_MEMBERSHIP_ROLE
+      });
       return;
     }
     req.identity = { subject: verified.payload.sub, issuer, claims: verified.payload };

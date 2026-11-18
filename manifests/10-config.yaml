@@ -11,6 +11,7 @@ data:
   KAFKA_SASL_MECHANISM: "scram-sha-256"
   OIDC_ISSUERS: "https://auth.suncoast.systems/realms/internal,https://auth.suncoast.systems/realms/external"
   OIDC_AUDIENCES: ""
+  REQUIRED_MEMBERSHIP_ROLE: "research_application_users"
   OPENAPI_SERVER_URL: "/research"
   OPENWEBUI_IDENTITY_ENABLED: "true"
   OPENWEBUI_BASE_URL: "http://open-webui.ollama.svc.cluster.local:80"

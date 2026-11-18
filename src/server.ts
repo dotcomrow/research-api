@@ -69,7 +69,7 @@ app.use("/v1", async (req: Request, _res: Response, next: NextFunction) => {
   );
   let openWebUiUserId = result.rows[0]?.openwebui_user_id ?? null;
   const mutation = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
-  if (mutation && config.OPENWEBUI_IDENTITY_ENABLED && !openWebUiUserId) {
+  if (mutation && config.OPENWEBUI_IDENTITY_ENABLED) {
     const subjectToken = extractBearer(req.header("authorization"));
     if (!subjectToken) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
     const provisioned = await provisionOpenWebUiUser(subjectToken);
