@@ -2,9 +2,10 @@ import { config } from "./config.js";
 
 type TokenExchangeResponse = {
   access_token?: unknown;
+  user_id?: unknown;
 };
 
-export async function provisionOpenWebUiUser(subjectToken: string, userId: string): Promise<{ userId: string }> {
+export async function provisionOpenWebUiUser(subjectToken: string): Promise<{ userId: string }> {
   const form = new URLSearchParams({
     grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
     subject_token: subjectToken,
@@ -24,5 +25,8 @@ export async function provisionOpenWebUiUser(subjectToken: string, userId: strin
   if (typeof result.access_token !== "string" || !result.access_token) {
     throw Object.assign(new Error("openwebui_identity_provisioning_failed: token missing"), { statusCode: 503 });
   }
-  return { userId };
+  if (typeof result.user_id !== "string" || !result.user_id) {
+    throw Object.assign(new Error("openwebui_identity_provisioning_failed: user_id missing"), { statusCode: 503 });
+  }
+  return { userId: result.user_id };
 }

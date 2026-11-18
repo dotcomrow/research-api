@@ -62,7 +62,7 @@ app.use("/v1", async (req: Request, _res: Response, next: NextFunction) => {
   if (mutation && config.OPENWEBUI_IDENTITY_ENABLED && !openWebUiUserId) {
     const subjectToken = extractBearer(req.header("authorization"));
     if (!subjectToken) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
-    const provisioned = await provisionOpenWebUiUser(subjectToken, identity.subject);
+    const provisioned = await provisionOpenWebUiUser(subjectToken);
     openWebUiUserId = provisioned.userId;
     await pool.query(
       `UPDATE research.principals SET openwebui_user_id = $2, last_seen_at = now()
