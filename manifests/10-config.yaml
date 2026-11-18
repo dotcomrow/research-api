@@ -13,5 +13,6 @@ data:
   OIDC_AUDIENCES: ""
   OPENAPI_SERVER_URL: "/research"
   OPENWEBUI_IDENTITY_ENABLED: "true"
+  OPENWEBUI_BASE_URL: "http://open-webui.ollama.svc.cluster.local:80"
   OPENWEBUI_AUTH_BRIDGE_URL: "http://openwebui-auth-bridge.ollama.svc.cluster.local:8080"
   OPENWEBUI_IDENTITY_TIMEOUT_MS: "10000"

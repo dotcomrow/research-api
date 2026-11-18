@@ -17,6 +17,7 @@ const schema = z.object({
   OIDC_AUDIENCES: z.string().default(""),
   OPENAPI_SERVER_URL: z.string().default("/research"),
   OPENWEBUI_IDENTITY_ENABLED: z.string().default("false").transform((value) => value.toLowerCase() === "true"),
+  OPENWEBUI_BASE_URL: z.string().url().default("http://open-webui.ollama.svc.cluster.local:80"),
   OPENWEBUI_AUTH_BRIDGE_URL: z.string().url().default("http://openwebui-auth-bridge.ollama.svc.cluster.local:8080"),
   OPENWEBUI_IDENTITY_TIMEOUT_MS: z.coerce.number().int().positive().default(10000)
 });

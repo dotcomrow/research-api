@@ -7,7 +7,11 @@ import { authenticate, extractBearer, principalSubject, requireWorkspace } from 
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
 import { disconnectKafka, publishCommand } from "./kafka.js";
-import { provisionOpenWebUiUser } from "./openwebui.js";
+import {
+  getOpenWebUiResearchQuestion,
+  listOpenWebUiResearchQuestions,
+  provisionOpenWebUiUser
+} from "./openwebui.js";
 import { openApiSpec } from "./openapi.js";
 
 const app = express();
@@ -30,6 +34,12 @@ app.use("/v1", authenticate);
 function requestPrincipal(req: Request): string {
   if (!req.identity) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
   return principalSubject(req.identity);
+}
+
+function requestBearer(req: Request): string {
+  const token = extractBearer(req.header("authorization"));
+  if (!token) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
+  return token;
 }
 
 function claimString(req: Request, key: string): string | null {
@@ -878,21 +888,12 @@ app.post("/v1/projects/:projectId/collection-specs/:specId/runs", async (req, re
 
 const questionInput = z.object({ question: z.string().min(3).max(8000), filters: z.record(z.string(), z.unknown()).default({}) });
 app.get("/v1/projects/:projectId/questions", async (req, res) => {
-  const questions = await withWorkspace(req.workspaceId!, (client) => rows(client,
-    `SELECT rq.id, rq.question_text, rq.asked_by, rq.status, rq.created_at, rq.answered_at,
-            rq.openwebui_user_id, rq.openwebui_chat_id,
-            ga.id AS answer_id, ga.answer_text, ga.model_ref, ga.confidence,
-            ga.generated_for
-     FROM research.research_questions rq
-     LEFT JOIN LATERAL (
-       SELECT id, answer_text, model_ref, confidence, generated_for
-       FROM research.generated_answers
-       WHERE question_id = rq.id
-       ORDER BY answer_version DESC LIMIT 1
-     ) ga ON true
-     WHERE rq.project_id = $1
-     ORDER BY rq.created_at DESC LIMIT 100`, [req.params.projectId]));
-  res.json({ questions });
+  const chats = await listOpenWebUiResearchQuestions({
+    subjectToken: requestBearer(req),
+    workspaceId: req.workspaceId!,
+    projectId: req.params.projectId
+  });
+  res.json({ questions: chats.map((chat) => chat.question) });
 });
 
 app.post("/v1/projects/:projectId/questions", async (req, res) => {
@@ -945,28 +946,44 @@ app.post("/v1/projects/:projectId/questions", async (req, res) => {
 });
 
 app.get("/v1/questions/:questionId", async (req, res) => {
-  const result = await withWorkspace(req.workspaceId!, async (client) => {
-    const [question] = await rows<Record<string, unknown>>(client,
-      `SELECT id, project_id, question_text, asked_by, status, filters, openwebui_user_id,
-              openwebui_chat_id, created_at, answered_at
-       FROM research.research_questions WHERE id = $1`, [req.params.questionId]);
-    if (!question) return null;
-    const [answer] = await rows<Record<string, unknown>>(client,
-      `SELECT id, answer_version, answer_text, model_ref, confidence, status, generated_for,
-              openwebui_chat_id, created_at
-       FROM research.generated_answers WHERE question_id = $1
-       ORDER BY answer_version DESC LIMIT 1`, [req.params.questionId]);
-    const citations = answer ? await rows(client,
-      `SELECT ac.ordinal, ac.claim_text, ei.id AS evidence_item_id, ei.excerpt,
-              a.title AS artifact_title, a.canonical_url
-       FROM research.answer_citations ac
-       JOIN research.evidence_items ei ON ei.id = ac.evidence_item_id
-       JOIN research.artifacts a ON a.id = ei.artifact_id
-       WHERE ac.answer_id = $1 ORDER BY ac.ordinal`, [answer.id]) : [];
-    return { question, answer: answer ?? null, citations };
+  const chat = await getOpenWebUiResearchQuestion({
+    subjectToken: requestBearer(req),
+    workspaceId: req.workspaceId!,
+    questionId: req.params.questionId
   });
-  if (!result) return res.status(404).json({ error: "question_not_found" });
-  res.json(result);
+  if (chat) {
+    const { workspaceId: _workspaceId, ...result } = chat;
+    res.json(result);
+    return;
+  }
+
+  // The database remains the async work ledger only. It provides no displayed
+  // question or answer content while OpenWebUI is still creating the chat.
+  const pending = await withWorkspace(req.workspaceId!, async (client) => {
+    const [record] = await rows<{ id: string; project_id: string; status: string; created_at: Date }>(client,
+      `SELECT id, project_id, status, created_at
+       FROM research.research_questions WHERE id = $1 AND asked_by = $2`,
+      [req.params.questionId, requestPrincipal(req)]);
+    return record;
+  });
+  if (!pending) return res.status(404).json({ error: "question_not_found" });
+  res.json({
+    question: {
+      id: pending.id,
+      project_id: pending.project_id,
+      question_text: "",
+      status: pending.status,
+      created_at: pending.created_at,
+      answered_at: null,
+      answer_id: null,
+      answer_text: null,
+      model_ref: null,
+      confidence: null,
+      source: "processing-ledger"
+    },
+    answer: null,
+    citations: []
+  });
 });
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

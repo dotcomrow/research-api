@@ -52,9 +52,9 @@ export const openApiSpec = {
     "/v1/projects/{projectId}/observations": { get: { operationId: "listObservations", summary: "List classified observations and evidence", responses: { "200": { description: "Observations" } } } },
     "/v1/projects/{projectId}/processing-failures": { get: { operationId: "listProcessingFailures", summary: "List unresolved and historical processing failures", responses: { "200": { description: "Failures" } } } },
     "/v1/projects/{projectId}/questions": {
-      get: { operationId: "listQuestions", summary: "List research questions and latest answers", responses: { "200": { description: "Questions" } } },
+      get: { operationId: "listQuestions", summary: "List the authenticated user's OpenWebUI research questions and answers", responses: { "200": { description: "OpenWebUI research chats" } } },
       post: { operationId: "askQuestion", summary: "Ask an evidence-grounded question", responses: { "202": { description: "Queued" } } }
     },
-    "/v1/questions/{questionId}": { get: { operationId: "getQuestion", summary: "Get question and latest answer", responses: { "200": { description: "Question" } } } }
+    "/v1/questions/{questionId}": { get: { operationId: "getQuestion", summary: "Get a user-owned OpenWebUI research question and answer", responses: { "200": { description: "OpenWebUI research chat" } } } }
   }
 };

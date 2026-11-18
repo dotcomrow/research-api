@@ -28,8 +28,10 @@ subject. `POST /v1/workspaces` creates a workspace and its first owner. These
 two routes do not require `X-Workspace-ID`.
 
 The GUI uses project-scoped browse routes for configured tasks, collection
-runs, artifacts and analyses, observations, processing failures, and question
-history. Mutations remain narrow: project creation, source/task creation, task
+runs, artifacts and analyses, observations, and processing failures. Question
+and answer history is read from the authenticated user's OpenWebUI chats; the
+research database remains the asynchronous work ledger and evidence store.
+Mutations remain narrow: project creation, source/task creation, task
 schedule/status updates, run-now, and evidence-grounded questions.
 
 The API also exposes reusable investigation recipes. Creating an investigation
