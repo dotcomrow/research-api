@@ -13,6 +13,7 @@ import {
   provisionOpenWebUiUser
 } from "./openwebui.js";
 import { openApiSpec } from "./openapi.js";
+import { jsonbParameter } from "./sql.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -473,7 +474,7 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
          CASE WHEN $7 = 'active' THEN now() ELSE NULL END)`,
       [programId, req.workspaceId, req.params.projectId, input.programKey, input.name,
-       input.description ?? null, status, input.seedTerms, input.seedUrls,
+       input.description ?? null, status, jsonbParameter(input.seedTerms), jsonbParameter(input.seedUrls),
        { follow_links: input.followLinks, max_depth: input.maxDepth, max_links_per_page: input.maxLinksPerPage },
        { broad_interval: input.scanInterval, candidate_interval: "1d", opportunity_interval: "2h" },
        { max_pages_per_cycle: input.maxPagesPerCycle, max_artifacts_per_day: 10000, max_ai_tokens_per_day: 1000000 },
