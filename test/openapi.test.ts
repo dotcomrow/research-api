@@ -26,6 +26,13 @@ test("workspace and project operations retain the action names used by the MFE",
   assert.equal(openApiSpec.paths["/v1/workspaces"].post.operationId, "createWorkspace");
   assert.equal(openApiSpec.paths["/v1/projects"].get.operationId, "listProjects");
   assert.equal(openApiSpec.paths["/v1/projects"].post.operationId, "createProject");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}"].delete.operationId, "deleteProject");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/deletion-impact"].get.operationId, "getProjectDeletionImpact");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/policy-rules"].get.operationId, "listProjectPolicyRules");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/policy-rules"].post.operationId, "createProjectPolicyRule");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/policy-rules/{ruleId}"].patch.operationId, "updateProjectPolicyRule");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/policy-rules/{ruleId}"].delete.operationId, "deleteProjectPolicyRule");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/policy-re-evaluations"].post.operationId, "reevaluateProjectPolicy");
 });
 
 test("investigation and continuous-research operations retain the action names used by the MFE", () => {

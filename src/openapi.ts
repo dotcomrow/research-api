@@ -22,7 +22,21 @@ export const openApiSpec = {
       get: { operationId: "listProjects", summary: "List projects", parameters: [{ $ref: "#/components/parameters/workspace" }], responses: { "200": { description: "Projects" } } },
       post: { operationId: "createProject", summary: "Create a project", parameters: [{ $ref: "#/components/parameters/workspace" }], responses: { "201": { description: "Created" } } }
     },
-    "/v1/projects/{projectId}": { get: { operationId: "getProject", summary: "Get a project and live counts", responses: { "200": { description: "Project" } } } },
+    "/v1/projects/{projectId}": {
+      get: { operationId: "getProject", summary: "Get a project and live counts", responses: { "200": { description: "Project" } } },
+      delete: { operationId: "deleteProject", summary: "Permanently delete a project after exact-name confirmation", responses: { "200": { description: "Deleted" }, "403": { description: "Workspace administrator required" }, "409": { description: "Confirmation mismatch" } } }
+    },
+    "/v1/projects/{projectId}/deletion-impact": { get: { operationId: "getProjectDeletionImpact", summary: "Preview the records affected by permanent project deletion", responses: { "200": { description: "Deletion impact" }, "403": { description: "Workspace administrator required" } } } },
+    "/v1/projects/{projectId}/policy-rules": {
+      get: { operationId: "listProjectPolicyRules", summary: "List the versioned Drools policy rules for a project", responses: { "200": { description: "Policy rules" } } },
+      post: { operationId: "createProjectPolicyRule", summary: "Create a project policy rule", responses: { "201": { description: "Created" }, "403": { description: "Workspace administrator required" } } }
+    },
+    "/v1/projects/{projectId}/policy-rules/{ruleId}": {
+      patch: { operationId: "updateProjectPolicyRule", summary: "Update and version a project policy rule", responses: { "200": { description: "Updated" }, "409": { description: "Version conflict" } } },
+      delete: { operationId: "deleteProjectPolicyRule", summary: "Soft-delete and version a project policy rule", responses: { "200": { description: "Deleted" }, "409": { description: "Version conflict" } } }
+    },
+    "/v1/projects/{projectId}/policy-rules/{ruleId}/versions": { get: { operationId: "listProjectPolicyRuleVersions", summary: "List immutable policy rule versions", responses: { "200": { description: "Rule versions" } } } },
+    "/v1/projects/{projectId}/policy-re-evaluations": { post: { operationId: "reevaluateProjectPolicy", summary: "Re-evaluate existing analyzed evidence without recollecting sources", responses: { "202": { description: "Queued" }, "403": { description: "Workspace administrator required" } } } },
     "/v1/source-types": { get: { operationId: "listSourceTypes", summary: "List source types", responses: { "200": { description: "Source types" } } } },
     "/v1/investigation-recipes": { get: { operationId: "listInvestigationRecipes", summary: "List reusable research expansion recipes", responses: { "200": { description: "Recipes" } } } },
     "/v1/projects/{projectId}/investigations": {

@@ -178,7 +178,8 @@ app.get("/v1/projects", async (req, res) => {
             p.settings, p.created_at, p.updated_at,
             (SELECT count(*)::int FROM research.collection_specs cs WHERE cs.project_id = p.id) AS task_count,
             (SELECT count(*)::int FROM research.artifacts a WHERE a.project_id = p.id) AS artifact_count,
-            (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count
+            (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count,
+            (SELECT count(*)::int FROM research.findings f WHERE f.project_id = p.id AND f.status <> 'archived') AS finding_count
      FROM research.projects p WHERE p.workspace_id = $1 ORDER BY p.updated_at DESC`, [req.workspaceId]));
   res.json({ projects });
 });
@@ -226,12 +227,319 @@ app.get("/v1/projects/:projectId", async (req, res) => {
               (SELECT count(*)::int FROM research.collection_runs cr WHERE cr.project_id = p.id) AS run_count,
               (SELECT count(*)::int FROM research.artifacts a WHERE a.project_id = p.id) AS artifact_count,
               (SELECT count(*)::int FROM research.evidence_items ei WHERE ei.project_id = p.id) AS evidence_count,
-              (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count
+              (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count,
+              (SELECT count(*)::int FROM research.findings f WHERE f.project_id = p.id AND f.status <> 'archived') AS finding_count
        FROM research.projects p WHERE p.id = $1`, [req.params.projectId]);
     return record;
   });
   if (!project) return res.status(404).json({ error: "project_not_found" });
   res.json({ project });
+});
+
+type ProjectDeletionImpact = {
+  project_id: string;
+  project_key: string;
+  project_name: string;
+  task_count: number;
+  run_count: number;
+  artifact_count: number;
+  external_object_count: number;
+  evidence_count: number;
+  observation_count: number;
+  finding_count: number;
+  question_count: number;
+  investigation_count: number;
+  program_count: number;
+  policy_rule_count: number;
+};
+
+async function requireWorkspaceAdministrator(client: PoolClient, req: Request): Promise<void> {
+  const membership = await client.query<{ workspace_role: string }>(
+    `SELECT workspace_role FROM research.workspace_principals
+     WHERE workspace_id = $1 AND subject_type = 'user' AND subject_id = $2 AND status = 'active'`,
+    [req.workspaceId, requestPrincipal(req)]
+  );
+  if (!['owner', 'administrator'].includes(membership.rows[0]?.workspace_role ?? '')) {
+    throw Object.assign(new Error('workspace_administrator_required'), { statusCode: 403 });
+  }
+}
+
+async function projectDeletionImpact(client: PoolClient, projectId: string, lock = false): Promise<ProjectDeletionImpact> {
+  const result = await client.query<ProjectDeletionImpact>(
+    `SELECT p.id AS project_id, p.project_key, p.name AS project_name,
+       (SELECT count(*)::int FROM research.collection_specs cs WHERE cs.project_id = p.id) AS task_count,
+       (SELECT count(*)::int FROM research.collection_runs cr WHERE cr.project_id = p.id) AS run_count,
+       (SELECT count(*)::int FROM research.artifacts a WHERE a.project_id = p.id) AS artifact_count,
+       (SELECT count(*)::int FROM research.artifacts a WHERE a.project_id = p.id AND a.object_uri IS NOT NULL) AS external_object_count,
+       (SELECT count(*)::int FROM research.evidence_items ei WHERE ei.project_id = p.id) AS evidence_count,
+       (SELECT count(*)::int FROM research.observations o WHERE o.project_id = p.id) AS observation_count,
+       (SELECT count(*)::int FROM research.findings f WHERE f.project_id = p.id) AS finding_count,
+       (SELECT count(*)::int FROM research.research_questions rq WHERE rq.project_id = p.id) AS question_count,
+       (SELECT count(*)::int FROM research.investigations i WHERE i.project_id = p.id) AS investigation_count,
+       (SELECT count(*)::int FROM research.research_programs rp WHERE rp.project_id = p.id) AS program_count,
+       (SELECT count(*)::int FROM research.project_policy_rules pr WHERE pr.project_id = p.id AND pr.status <> 'deleted') AS policy_rule_count
+     FROM research.projects p WHERE p.id = $1${lock ? ' FOR UPDATE' : ''}`,
+    [projectId]
+  );
+  const impact = result.rows[0];
+  if (!impact) throw Object.assign(new Error('project_not_found'), { statusCode: 404 });
+  return impact;
+}
+
+app.get("/v1/projects/:projectId/deletion-impact", async (req, res) => {
+  const impact = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    return projectDeletionImpact(client, req.params.projectId);
+  });
+  res.json({ impact, externalObjectsRetained: true });
+});
+
+const deleteProjectInput = z.object({ confirmation: z.string().min(1).max(160) });
+
+app.delete("/v1/projects/:projectId", async (req, res) => {
+  const input = deleteProjectInput.parse(req.body);
+  const result = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    const impact = await projectDeletionImpact(client, req.params.projectId, true);
+    if (input.confirmation !== impact.project_name) {
+      throw Object.assign(new Error('project_name_confirmation_mismatch'), { statusCode: 409 });
+    }
+    const sourceConnections = await client.query<{ source_connection_id: string }>(
+      `SELECT DISTINCT source_connection_id FROM research.collection_specs WHERE project_id = $1`,
+      [req.params.projectId]
+    );
+    await recordAction(client, req, {
+      actionKey: 'project.delete',
+      resourceType: 'project',
+      resourceId: impact.project_id,
+      status: 'succeeded',
+      metadata: { project_key: impact.project_key, project_name: impact.project_name, impact, external_objects_retained: true }
+    });
+    await client.query('DELETE FROM research.projects WHERE id = $1', [impact.project_id]);
+    const connectionIds = sourceConnections.rows.map((row) => row.source_connection_id);
+    const removedConnections = connectionIds.length === 0 ? 0 : (await client.query(
+      `DELETE FROM research.source_connections sc
+       WHERE sc.id = ANY($1::uuid[])
+         AND NOT EXISTS (SELECT 1 FROM research.collection_specs cs WHERE cs.source_connection_id = sc.id)
+         AND NOT EXISTS (SELECT 1 FROM research.artifacts a WHERE a.source_connection_id = sc.id)`,
+      [connectionIds]
+    )).rowCount ?? 0;
+    return { impact, removedConnections };
+  });
+  res.json({
+    deletedProjectId: result.impact.project_id,
+    impact: result.impact,
+    externalObjectsRetained: true,
+    orphanedSourceConnectionsRemoved: result.removedConnections
+  });
+});
+
+const policyRuleConditions = z.object({
+  minimum_complaints: z.number().int().min(0).max(10000).default(0),
+  minimum_feature_requests: z.number().int().min(0).max(10000).default(0),
+  minimum_strengths: z.number().int().min(0).max(10000).default(0),
+  minimum_distinct_sources: z.number().int().min(0).max(10000).default(0),
+  minimum_rating_count: z.number().int().min(0).max(100000000).default(0),
+  maximum_rating: z.number().min(0).max(5).nullable().default(null),
+  minimum_engagement_score: z.number().min(0).max(100000000).default(0),
+  source_types: z.array(z.string().min(1).max(100)).max(50).default([])
+});
+
+const policyRuleActions = z.object({
+  base_score: z.number().min(0).max(100).default(0),
+  complaint_weight: z.number().min(0).max(100).default(0),
+  feature_request_weight: z.number().min(0).max(100).default(0),
+  source_weight: z.number().min(0).max(100).default(0),
+  strength_weight: z.number().min(-100).max(100).default(0),
+  maximum_score_contribution: z.number().min(0).max(100).default(100),
+  priority: z.number().int().min(0).max(1000).default(100),
+  revisit_hours: z.number().int().min(1).max(8760).default(168),
+  minimum_confidence: z.number().min(0).max(1).nullable().default(null),
+  use_ai_summary: z.boolean().nullable().default(null),
+  promote_immediately: z.boolean().default(false),
+  reason: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/)
+});
+
+const policyRuleCreateInput = z.object({
+  ruleKey: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
+  name: z.string().min(2).max(160),
+  description: z.string().max(2000).optional(),
+  decisionPoint: z.string().min(2).max(100).default("artifact-processing"),
+  status: z.enum(["active", "disabled"]).default("active"),
+  sortOrder: z.number().int().min(0).max(10000).default(100),
+  conditions: policyRuleConditions,
+  actions: policyRuleActions
+});
+
+const policyRuleUpdateInput = z.object({
+  expectedVersion: z.number().int().positive(),
+  name: z.string().min(2).max(160).optional(),
+  description: z.string().max(2000).nullable().optional(),
+  decisionPoint: z.string().min(2).max(100).optional(),
+  status: z.enum(["active", "disabled"]).optional(),
+  sortOrder: z.number().int().min(0).max(10000).optional(),
+  conditions: policyRuleConditions.optional(),
+  actions: policyRuleActions.optional()
+});
+
+async function recordPolicyRuleVersion(client: PoolClient, ruleId: string, actor: string, changeKind: "created" | "updated" | "deleted"): Promise<void> {
+  await client.query(
+    `INSERT INTO research.project_policy_rule_versions
+      (rule_id, workspace_id, project_id, rule_key, version, name, description,
+       decision_point, status, sort_order, conditions, actions, changed_by, change_kind)
+     SELECT id, workspace_id, project_id, rule_key, version, name, description,
+       decision_point, status, sort_order, conditions, actions, $2, $3
+     FROM research.project_policy_rules WHERE id = $1`,
+    [ruleId, actor, changeKind]
+  );
+}
+
+app.get("/v1/projects/:projectId/policy-rules", async (req, res) => {
+  const rules = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT id, rule_key, name, description, decision_point, status, sort_order,
+            conditions, actions, version, created_by, updated_by, created_at, updated_at
+     FROM research.project_policy_rules
+     WHERE project_id = $1 AND status <> 'deleted'
+     ORDER BY sort_order, rule_key`, [req.params.projectId]));
+  res.json({ rules });
+});
+
+app.get("/v1/projects/:projectId/policy-rules/:ruleId/versions", async (req, res) => {
+  const versions = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT version, rule_key, name, description, decision_point, status, sort_order,
+            conditions, actions, changed_by, change_kind, created_at
+     FROM research.project_policy_rule_versions
+     WHERE project_id = $1 AND rule_id = $2 ORDER BY version DESC`,
+    [req.params.projectId, req.params.ruleId]));
+  res.json({ versions });
+});
+
+app.post("/v1/projects/:projectId/policy-rules", async (req, res) => {
+  const input = policyRuleCreateInput.parse(req.body);
+  const rule = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
+    if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
+    const result = await client.query(
+      `INSERT INTO research.project_policy_rules
+        (workspace_id, project_id, rule_key, name, description, decision_point,
+         status, sort_order, conditions, actions, created_by, updated_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+       RETURNING *`,
+      [req.workspaceId, req.params.projectId, input.ruleKey, input.name, input.description ?? null,
+       input.decisionPoint, input.status, input.sortOrder, input.conditions, input.actions, requestPrincipal(req)]
+    );
+    const created = result.rows[0]!;
+    await recordPolicyRuleVersion(client, String(created.id), requestPrincipal(req), "created");
+    await recordAction(client, req, {
+      actionKey: "policy_rule.create", resourceType: "project_policy_rule",
+      resourceId: String(created.id), projectId: req.params.projectId,
+      metadata: { rule_key: input.ruleKey, version: 1 }
+    });
+    return created;
+  });
+  res.status(201).json({ rule });
+});
+
+app.patch("/v1/projects/:projectId/policy-rules/:ruleId", async (req, res) => {
+  const input = policyRuleUpdateInput.parse(req.body);
+  const rule = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    const result = await client.query(
+      `UPDATE research.project_policy_rules SET
+         name = COALESCE($4, name),
+         description = CASE WHEN $5 THEN $6 ELSE description END,
+         decision_point = COALESCE($7, decision_point),
+         status = COALESCE($8, status),
+         sort_order = COALESCE($9, sort_order),
+         conditions = COALESCE($10, conditions),
+         actions = COALESCE($11, actions),
+         version = version + 1,
+         updated_by = $12,
+         updated_at = now()
+       WHERE id = $1 AND project_id = $2 AND version = $3 AND status <> 'deleted'
+       RETURNING *`,
+      [req.params.ruleId, req.params.projectId, input.expectedVersion, input.name ?? null,
+       input.description !== undefined, input.description ?? null, input.decisionPoint ?? null,
+       input.status ?? null, input.sortOrder ?? null, input.conditions ?? null, input.actions ?? null,
+       requestPrincipal(req)]
+    );
+    const updated = result.rows[0];
+    if (!updated) throw Object.assign(new Error("policy_rule_version_conflict"), { statusCode: 409 });
+    await recordPolicyRuleVersion(client, String(updated.id), requestPrincipal(req), "updated");
+    await recordAction(client, req, {
+      actionKey: "policy_rule.update", resourceType: "project_policy_rule",
+      resourceId: String(updated.id), projectId: req.params.projectId,
+      metadata: { rule_key: updated.rule_key, version: updated.version, changed_fields: Object.keys(input).filter((key) => key !== "expectedVersion") }
+    });
+    return updated;
+  });
+  res.json({ rule });
+});
+
+app.delete("/v1/projects/:projectId/policy-rules/:ruleId", async (req, res) => {
+  const input = z.object({ expectedVersion: z.number().int().positive() }).parse(req.body);
+  const rule = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    const result = await client.query(
+      `UPDATE research.project_policy_rules SET status = 'deleted', version = version + 1,
+         updated_by = $4, updated_at = now()
+       WHERE id = $1 AND project_id = $2 AND version = $3 AND status <> 'deleted'
+       RETURNING *`,
+      [req.params.ruleId, req.params.projectId, input.expectedVersion, requestPrincipal(req)]
+    );
+    const deleted = result.rows[0];
+    if (!deleted) throw Object.assign(new Error("policy_rule_version_conflict"), { statusCode: 409 });
+    await recordPolicyRuleVersion(client, String(deleted.id), requestPrincipal(req), "deleted");
+    await recordAction(client, req, {
+      actionKey: "policy_rule.delete", resourceType: "project_policy_rule",
+      resourceId: String(deleted.id), projectId: req.params.projectId,
+      metadata: { rule_key: deleted.rule_key, version: deleted.version }
+    });
+    return deleted;
+  });
+  res.json({ deletedRuleId: rule.id, version: rule.version });
+});
+
+app.post("/v1/projects/:projectId/policy-re-evaluations", async (req, res) => {
+  const input = z.object({ limit: z.number().int().min(1).max(5000).default(5000) }).parse(req.body ?? {});
+  const actorPrincipalId = requestPrincipal(req);
+  const batchId = randomUUID();
+  const artifactIds = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
+    if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
+    const result = await client.query<{ id: string }>(
+      `SELECT DISTINCT a.id
+       FROM research.artifacts a
+       JOIN research.artifact_analyses aa ON aa.artifact_id = a.id
+       WHERE a.project_id = $1 AND a.deleted_at IS NULL
+       ORDER BY a.id LIMIT $2`, [req.params.projectId, input.limit]
+    );
+    await recordAction(client, req, {
+      actionKey: "project_policy.reevaluate", resourceType: "policy_reevaluation",
+      resourceId: batchId, projectId: req.params.projectId, status: "requested",
+      metadata: { artifact_count: result.rowCount, recollection: false }
+    });
+    return result.rows.map((row) => row.id);
+  });
+  const queueErrors: string[] = [];
+  for (let offset = 0; offset < artifactIds.length; offset += 25) {
+    const chunk = artifactIds.slice(offset, offset + 25);
+    const results = await Promise.allSettled(chunk.map((artifactId) => publishCommand({
+      topic: "research.artifact.ingested.v1",
+      eventType: "research.policy.reevaluation.requested",
+      workspaceId: req.workspaceId!,
+      projectId: req.params.projectId,
+      actorPrincipalId,
+      idempotencyKey: `policy-reevaluation:${batchId}:${artifactId}`,
+      payload: { artifact_id: artifactId, reevaluation_batch_id: batchId, recollect: false }
+    })));
+    results.forEach((result, index) => {
+      if (result.status === "rejected") queueErrors.push(`${chunk[index]}: ${result.reason instanceof Error ? result.reason.message : "queue failed"}`);
+    });
+  }
+  res.status(202).json({ batchId, artifactsQueued: artifactIds.length - queueErrors.length, queueErrors });
 });
 
 app.get("/v1/source-types", async (req, res) => {
@@ -830,7 +1138,29 @@ app.get("/v1/projects/:projectId/processing-failures", async (req, res) => {
 
 app.get("/v1/projects/:projectId/opportunities", async (req, res) => {
   const opportunities = await withWorkspace(req.workspaceId!, (client) => rows(client,
-    `SELECT * FROM research.opportunity_feed WHERE project_id = $1 ORDER BY current_score DESC NULLS LAST, updated_at DESC LIMIT 200`,
+    `SELECT opportunity.*,
+            COALESCE(evidence.items, '[]'::jsonb) AS evidence
+     FROM research.opportunity_feed opportunity
+     LEFT JOIN LATERAL (
+       SELECT jsonb_agg(jsonb_build_object(
+         'id', ei.id,
+         'excerpt', ei.excerpt,
+         'confidence', ei.confidence,
+         'artifact_title', a.title,
+         'canonical_url', a.canonical_url,
+         'source_name', sc.name,
+         'source_type_key', sc.source_type_key,
+         'weight', fe.weight,
+         'rationale', fe.rationale
+       ) ORDER BY fe.weight DESC, ei.created_at DESC) AS items
+       FROM research.finding_evidence fe
+       JOIN research.evidence_items ei ON ei.id = fe.evidence_item_id
+       JOIN research.artifacts a ON a.id = ei.artifact_id
+       JOIN research.source_connections sc ON sc.id = a.source_connection_id
+       WHERE fe.finding_id = opportunity.id
+     ) evidence ON true
+     WHERE opportunity.project_id = $1
+     ORDER BY opportunity.current_score DESC NULLS LAST, opportunity.updated_at DESC LIMIT 200`,
     [req.params.projectId]));
   res.json({ opportunities });
 });
