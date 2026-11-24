@@ -66,7 +66,10 @@ app.use("/v1", async (req: Request, _res: Response, next: NextFunction) => {
        last_seen_at = now()
      RETURNING openwebui_user_id`,
     [principalId, identity.issuer, identity.subject, claimString(req, "email"), claimString(req, "name"),
-     claimString(req, "preferred_username"), { authorized_party: claimString(req, "azp") }]
+     claimString(req, "preferred_username"), {
+       authorized_party: claimString(req, "azp"),
+       keycloak_subject: identity.keycloakSubject
+     }]
   );
   let openWebUiUserId = result.rows[0]?.openwebui_user_id ?? null;
   const mutation = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);

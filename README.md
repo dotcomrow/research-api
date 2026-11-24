@@ -23,8 +23,11 @@ Required request headers after authentication:
 - `Authorization: Bearer <keycloak-jwt>`
 - `X-Workspace-ID: <uuid>` for workspace-scoped routes
 
-`GET /v1/workspaces` discovers memberships for the authenticated issuer and
-subject. `POST /v1/workspaces` creates a workspace and its first owner. These
+`GET /v1/workspaces` discovers memberships using the required
+`suncoast_identity_id` claim (`github:<numeric-id>`, `google:<sub>`, or
+`service:<realm>:<client-id>`). Keycloak's generated `sub` is retained only as audit
+metadata and is never used as the application principal. `POST /v1/workspaces`
+creates a workspace and its first owner. These
 two routes do not require `X-Workspace-ID`.
 
 The GUI uses project-scoped browse routes for configured tasks, collection

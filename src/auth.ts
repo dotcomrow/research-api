@@ -5,7 +5,7 @@ import { config } from "./config.js";
 declare global {
   namespace Express {
     interface Request {
-      identity?: { subject: string; issuer: string; claims: JWTPayload };
+      identity?: { subject: string; keycloakSubject: string; issuer: string; claims: JWTPayload };
       openWebUiIdentity?: { userId: string };
       workspaceId?: string;
     }
@@ -24,8 +24,13 @@ export function extractBearer(value: string | undefined): string | null {
   return match?.[1] ?? null;
 }
 
-export function principalSubject(identity: { subject: string; issuer: string }): string {
-  return `${identity.issuer}#${identity.subject}`;
+export function principalSubject(identity: { subject: string }): string {
+  return identity.subject;
+}
+
+export function stableIdentityId(claims: JWTPayload): string | null {
+  const value = claims.suncoast_identity_id;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function addRoleValues(value: unknown, roles: Set<string>): void {
@@ -73,6 +78,11 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
       res.status(401).json({ error: "token_subject_missing" });
       return;
     }
+    const stableSubject = stableIdentityId(verified.payload);
+    if (!stableSubject) {
+      res.status(401).json({ error: "stable_identity_missing" });
+      return;
+    }
     if (!hasRequiredMembershipRole(verified.payload, config.requiredMembershipRole)) {
       res.status(403).json({
         error: "required_membership_role_missing",
@@ -80,7 +90,12 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
       });
       return;
     }
-    req.identity = { subject: verified.payload.sub, issuer, claims: verified.payload };
+    req.identity = {
+      subject: stableSubject,
+      keycloakSubject: verified.payload.sub,
+      issuer,
+      claims: verified.payload
+    };
     next();
   } catch (error) {
     console.warn("[research-api] token validation failed", error instanceof Error ? error.message : error);
