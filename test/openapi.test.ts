@@ -44,3 +44,9 @@ test("investigation and continuous-research operations retain the action names u
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}"].patch.operationId, "updateResearchProgram");
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}/frontier"].get.operationId, "listDiscoveryFrontier");
 });
+
+test("paged research feeds expose the finding detail operation used for on-demand evidence", () => {
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/opportunities"].get.operationId, "listOpportunities");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/opportunities/{opportunityId}"].get.operationId, "getOpportunity");
+  assert.equal(openApiSpec.paths["/v1/projects/{projectId}/questions"].get.operationId, "listQuestions");
+});

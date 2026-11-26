@@ -244,10 +244,14 @@ export async function listOpenWebUiResearchQuestions(input: {
   subjectToken: string;
   workspaceId: string;
   projectId: string;
+  limit?: number;
+  offset?: number;
 }): Promise<OpenWebUiResearchQuestion[]> {
   const session = await exchangeOpenWebUiToken(input.subjectToken);
   const headers = await researchChatHeaders(session, [`suncoast-project-${input.projectId}`]);
-  const details = await chatDetails(session, headers);
+  const offset = Math.max(0, input.offset ?? 0);
+  const limit = Math.max(1, input.limit ?? 50);
+  const details = await chatDetails(session, headers.slice(offset, offset + limit));
   return details
     .filter((chat) => chat.user_id === session.userId)
     .map(normalizeOpenWebUiResearchChat)

@@ -1070,6 +1070,7 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
 
 app.get("/v1/projects/:projectId/runs", async (req, res) => {
   const limit = z.coerce.number().int().min(1).max(200).default(50).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
   const runs = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT cr.id, cr.collection_spec_id AS task_id, cs.name AS task_name,
             sc.source_type_key, cr.status, cr.requested_at, cr.started_at, cr.finished_at,
@@ -1079,17 +1080,18 @@ app.get("/v1/projects/:projectId/runs", async (req, res) => {
      JOIN research.collection_specs cs ON cs.id = cr.collection_spec_id
      JOIN research.source_connections sc ON sc.id = cs.source_connection_id
      WHERE cr.project_id = $1
-     ORDER BY cr.requested_at DESC LIMIT $2`, [req.params.projectId, limit]));
-  res.json({ runs });
+     ORDER BY cr.requested_at DESC LIMIT $2 OFFSET $3`, [req.params.projectId, limit + 1, offset]));
+  res.json({ runs: runs.slice(0, limit), pagination: { limit, offset, hasMore: runs.length > limit } });
 });
 
 app.get("/v1/projects/:projectId/artifacts", async (req, res) => {
   const limit = z.coerce.number().int().min(1).max(200).default(50).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
   const artifacts = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT a.id, a.title, a.canonical_url, a.media_type, a.published_at, a.captured_at,
             a.content_bytes, a.storage_profile, sc.source_type_key, sc.name AS source_name,
             parent_investigation.id AS investigation_id,
-            analysis.summary_text, analysis.result AS analysis_result,
+            analysis.summary_text,
             analysis.confidence, analysis.model_ref,
             processing.status AS processing_status, processing.error_summary AS processing_error
      FROM research.artifacts a
@@ -1099,7 +1101,7 @@ app.get("/v1/projects/:projectId/artifacts", async (req, res) => {
      LEFT JOIN research.investigation_steps parent_step ON parent_step.id = artifact_link.investigation_step_id
      LEFT JOIN research.investigations parent_investigation ON parent_investigation.id = parent_step.investigation_id
      LEFT JOIN LATERAL (
-       SELECT aa.summary_text, aa.result, aa.confidence, aa.model_ref
+       SELECT aa.summary_text, aa.confidence, aa.model_ref
        FROM research.artifact_analyses aa WHERE aa.artifact_id = a.id
        ORDER BY aa.created_at DESC LIMIT 1
      ) analysis ON true
@@ -1109,12 +1111,13 @@ app.get("/v1/projects/:projectId/artifacts", async (req, res) => {
        ORDER BY pr.started_at DESC NULLS LAST LIMIT 1
      ) processing ON true
      WHERE a.project_id = $1
-     ORDER BY a.captured_at DESC LIMIT $2`, [req.params.projectId, limit]));
-  res.json({ artifacts });
+     ORDER BY a.captured_at DESC LIMIT $2 OFFSET $3`, [req.params.projectId, limit + 1, offset]));
+  res.json({ artifacts: artifacts.slice(0, limit), pagination: { limit, offset, hasMore: artifacts.length > limit } });
 });
 
 app.get("/v1/projects/:projectId/observations", async (req, res) => {
   const limit = z.coerce.number().int().min(1).max(500).default(100).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
   const observations = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT o.id, o.observation_type, o.label, o.polarity, o.value_text, o.value_number,
             o.confidence, o.evidence_count, o.model_ref, o.observed_at,
@@ -1126,8 +1129,8 @@ app.get("/v1/projects/:projectId/observations", async (req, res) => {
      LEFT JOIN research.evidence_items ei ON ei.id = oe.evidence_item_id
      LEFT JOIN research.artifacts a ON a.id = ei.artifact_id
      WHERE o.project_id = $1
-     ORDER BY o.observed_at DESC LIMIT $2`, [req.params.projectId, limit]));
-  res.json({ observations });
+     ORDER BY o.observed_at DESC LIMIT $2 OFFSET $3`, [req.params.projectId, limit + 1, offset]));
+  res.json({ observations: observations.slice(0, limit), pagination: { limit, offset, hasMore: observations.length > limit } });
 });
 
 app.get("/v1/projects/:projectId/processing-failures", async (req, res) => {
@@ -1140,9 +1143,12 @@ app.get("/v1/projects/:projectId/processing-failures", async (req, res) => {
 });
 
 app.get("/v1/projects/:projectId/opportunities", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(100).default(25).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
+  const includeEvidence = String(req.query.includeEvidence ?? "true") !== "false";
   const opportunities = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT opportunity.*,
-            COALESCE(evidence.items, '[]'::jsonb) AS evidence
+            CASE WHEN $4 THEN COALESCE(evidence.items, '[]'::jsonb) ELSE '[]'::jsonb END AS evidence
      FROM research.opportunity_feed opportunity
      LEFT JOIN LATERAL (
        SELECT jsonb_agg(jsonb_build_object(
@@ -1161,18 +1167,43 @@ app.get("/v1/projects/:projectId/opportunities", async (req, res) => {
        JOIN research.artifacts a ON a.id = ei.artifact_id
        JOIN research.source_connections sc ON sc.id = a.source_connection_id
        WHERE fe.finding_id = opportunity.id
-     ) evidence ON true
+     ) evidence ON $4
      WHERE opportunity.project_id = $1
-     ORDER BY opportunity.current_score DESC NULLS LAST, opportunity.updated_at DESC LIMIT 200`,
-    [req.params.projectId]));
-  res.json({ opportunities });
+     ORDER BY opportunity.current_score DESC NULLS LAST, opportunity.updated_at DESC LIMIT $2 OFFSET $3`,
+    [req.params.projectId, limit + 1, offset, includeEvidence]));
+  res.json({ opportunities: opportunities.slice(0, limit), pagination: { limit, offset, hasMore: opportunities.length > limit } });
+});
+
+app.get("/v1/projects/:projectId/opportunities/:opportunityId", async (req, res) => {
+  const opportunities = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT opportunity.*, COALESCE(evidence.items, '[]'::jsonb) AS evidence
+     FROM research.opportunity_feed opportunity
+     LEFT JOIN LATERAL (
+       SELECT jsonb_agg(jsonb_build_object(
+         'id', ei.id, 'excerpt', ei.excerpt, 'confidence', ei.confidence,
+         'artifact_title', a.title, 'canonical_url', a.canonical_url,
+         'source_name', sc.name, 'source_type_key', sc.source_type_key,
+         'weight', fe.weight, 'rationale', fe.rationale
+       ) ORDER BY fe.weight DESC, ei.created_at DESC) AS items
+       FROM research.finding_evidence fe
+       JOIN research.evidence_items ei ON ei.id = fe.evidence_item_id
+       JOIN research.artifacts a ON a.id = ei.artifact_id
+       JOIN research.source_connections sc ON sc.id = a.source_connection_id
+       WHERE fe.finding_id = opportunity.id
+     ) evidence ON true
+     WHERE opportunity.project_id = $1 AND opportunity.id = $2`,
+    [req.params.projectId, req.params.opportunityId]));
+  if (!opportunities[0]) return res.status(404).json({ error: "opportunity_not_found" });
+  res.json({ opportunity: opportunities[0] });
 });
 
 app.get("/v1/projects/:projectId/concepts", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(200).default(50).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
   const concepts = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT * FROM research.concept_popularity WHERE project_id = $1
-     ORDER BY window_end DESC, importance_score DESC NULLS LAST LIMIT 500`, [req.params.projectId]));
-  res.json({ concepts });
+     ORDER BY window_end DESC, importance_score DESC NULLS LAST LIMIT $2 OFFSET $3`, [req.params.projectId, limit + 1, offset]));
+  res.json({ concepts: concepts.slice(0, limit), pagination: { limit, offset, hasMore: concepts.length > limit } });
 });
 
 app.get("/v1/evidence/:evidenceId", async (req, res) => {
@@ -1222,12 +1253,19 @@ app.post("/v1/projects/:projectId/collection-specs/:specId/runs", async (req, re
 
 const questionInput = z.object({ question: z.string().min(3).max(8000), filters: z.record(z.string(), z.unknown()).default({}) });
 app.get("/v1/projects/:projectId/questions", async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(100).default(25).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
   const chats = await listOpenWebUiResearchQuestions({
     subjectToken: requestBearer(req),
     workspaceId: req.workspaceId!,
-    projectId: req.params.projectId
+    projectId: req.params.projectId,
+    limit: limit + 1,
+    offset
   });
-  res.json({ questions: chats.map((chat) => chat.question) });
+  res.json({
+    questions: chats.slice(0, limit).map((chat) => ({ ...chat.question, answer_text: null })),
+    pagination: { limit, offset, hasMore: chats.length > limit }
+  });
 });
 
 app.post("/v1/projects/:projectId/questions", async (req, res) => {

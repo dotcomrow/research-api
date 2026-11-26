@@ -53,7 +53,8 @@ export const openApiSpec = {
     "/v1/projects/{projectId}/programs/{programId}/frontier": {
       get: { operationId: "listDiscoveryFrontier", summary: "Inspect discovered URLs and revisit state", responses: { "200": { description: "Frontier" } } }
     },
-    "/v1/projects/{projectId}/opportunities": { get: { operationId: "listOpportunities", summary: "Opportunity feed", responses: { "200": { description: "Findings" } } } },
+    "/v1/projects/{projectId}/opportunities": { get: { operationId: "listOpportunities", summary: "Paged opportunity summaries with optional evidence", responses: { "200": { description: "Findings" } } } },
+    "/v1/projects/{projectId}/opportunities/{opportunityId}": { get: { operationId: "getOpportunity", summary: "Get one opportunity with its evidence", responses: { "200": { description: "Finding detail" }, "404": { description: "Finding not found" } } } },
     "/v1/projects/{projectId}/concepts": { get: { operationId: "listConcepts", summary: "Concept popularity", responses: { "200": { description: "Concepts" } } } },
     "/v1/projects/{projectId}/sources": {
       get: { operationId: "listResearchTasks", summary: "List configured research tasks and latest run state", responses: { "200": { description: "Tasks" } } },
@@ -66,7 +67,7 @@ export const openApiSpec = {
     "/v1/projects/{projectId}/observations": { get: { operationId: "listObservations", summary: "List classified observations and evidence", responses: { "200": { description: "Observations" } } } },
     "/v1/projects/{projectId}/processing-failures": { get: { operationId: "listProcessingFailures", summary: "List unresolved and historical processing failures", responses: { "200": { description: "Failures" } } } },
     "/v1/projects/{projectId}/questions": {
-      get: { operationId: "listQuestions", summary: "List the authenticated user's OpenWebUI research questions and answers", responses: { "200": { description: "OpenWebUI research chats" } } },
+      get: { operationId: "listQuestions", summary: "List paged OpenWebUI research question summaries without full answer bodies", responses: { "200": { description: "OpenWebUI research chats" } } },
       post: { operationId: "askQuestion", summary: "Ask an evidence-grounded question", responses: { "202": { description: "Queued" } } }
     },
     "/v1/questions/{questionId}": { get: { operationId: "getQuestion", summary: "Get a user-owned OpenWebUI research question and answer", responses: { "200": { description: "OpenWebUI research chat" } } } }
