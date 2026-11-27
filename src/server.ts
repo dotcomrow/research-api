@@ -14,6 +14,7 @@ import {
 } from "./openwebui.js";
 import { openApiSpec } from "./openapi.js";
 import { jsonbParameter } from "./sql.js";
+import { resolveArtifactInvestigationTarget, type InvestigationTargetResolution } from "./investigation.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -565,6 +566,35 @@ function safeKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36) || "research";
 }
 
+async function resolveInvestigationTarget(
+  client: PoolClient,
+  projectId: string,
+  input: { targetKind: string; targetId?: string; targetName: string }
+): Promise<InvestigationTargetResolution> {
+  if (input.targetKind !== "artifact" || !input.targetId) {
+    return { searchText: input.targetName, context: { analysis_source: "submitted-target" } };
+  }
+  const result = await client.query(
+    `SELECT a.id AS artifact_id, a.title, analysis.summary_text, analysis.result AS analysis_result
+     FROM research.artifacts a
+     LEFT JOIN LATERAL (
+       SELECT aa.summary_text, aa.result
+       FROM research.artifact_analyses aa
+       WHERE aa.artifact_id = a.id
+       ORDER BY aa.created_at DESC LIMIT 1
+     ) analysis ON true
+     WHERE a.id = $1 AND a.project_id = $2 AND a.deleted_at IS NULL`,
+    [input.targetId, projectId]
+  );
+  if (result.rowCount !== 1) throw Object.assign(new Error("investigation_artifact_not_found"), { statusCode: 404 });
+  return resolveArtifactInvestigationTarget(result.rows[0] as {
+    artifact_id: string;
+    title: string | null;
+    summary_text: string | null;
+    analysis_result: unknown;
+  });
+}
+
 app.get("/v1/investigation-recipes", async (req, res) => {
   const recipes = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT recipe_key, version, domain_pack_key, name, description, target_kinds, definition
@@ -634,6 +664,8 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
     if (recipeResult.rowCount !== 1) throw Object.assign(new Error("investigation_recipe_not_found"), { statusCode: 404 });
     const recipe = recipeResult.rows[0] as { recipe_key: string; version: string; definition: { steps?: InvestigationRecipeStep[] }; target_kinds: string[] };
     if (!recipe.target_kinds.includes(input.targetKind)) throw Object.assign(new Error("target_kind_not_supported_by_recipe"), { statusCode: 400 });
+    const resolvedTarget = await resolveInvestigationTarget(client, req.params.projectId, input);
+    const investigationContext = { ...input.context, ...resolvedTarget.context };
     let depth = 0;
     if (input.parentInvestigationId) {
       const parent = await client.query(
@@ -658,7 +690,7 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
       [investigationId, req.workspaceId, req.params.projectId, recipe.recipe_key, recipe.version,
        input.parentInvestigationId ?? null, input.targetKind, input.targetId ?? null,
        input.targetName, input.targetUri ?? null, input.runNow ? "running" : "planned",
-       depth, input.maxDepth, input.context, requestPrincipal(req), `manual:${investigationId}`]);
+       depth, input.maxDepth, investigationContext, requestPrincipal(req), `manual:${investigationId}`]);
     const spawned: Array<{ stepId: string; collectionSpecId: string; name: string }> = [];
     for (const [index, step] of steps.entries()) {
       const stepId = randomUUID();
@@ -667,11 +699,13 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
       const queryKey = `inv-${suffix}-${stepKey}`.slice(0, 63);
       const queryDefinition = {
         ...(step.query_definition ?? {}),
-        target_name: input.targetName,
+        target_name: resolvedTarget.searchText,
+        display_target_name: input.targetName,
         target_uri: input.targetUri,
         target_kind: input.targetKind,
         target_id: input.targetId,
         investigation_id: investigationId,
+        investigation_context: resolvedTarget.context,
         country: "us",
         limit: 20,
         review_limit: 25
@@ -686,7 +720,7 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
         `INSERT INTO research.search_queries
           (project_id, query_key, name, query_text, query_definition, created_by)
          VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-        [req.params.projectId, queryKey, `${step.name}: ${input.targetName}`, input.targetName, queryDefinition, actorPrincipalId]);
+        [req.params.projectId, queryKey, `${step.name}: ${input.targetName}`, resolvedTarget.searchText, queryDefinition, actorPrincipalId]);
       const spec = await client.query(
         `INSERT INTO research.collection_specs
           (project_id, source_connection_id, search_query_id, spec_key, name,
@@ -711,7 +745,8 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
       resourceId: investigationId,
       projectId: req.params.projectId,
       status: input.runNow ? "requested" : "succeeded",
-      metadata: { recipe_key: input.recipeKey, target_kind: input.targetKind, task_count: spawned.length }
+      metadata: { recipe_key: input.recipeKey, target_kind: input.targetKind, task_count: spawned.length,
+        analysis_source: resolvedTarget.context.analysis_source ?? "submitted-target" }
     });
     return spawned;
   });
