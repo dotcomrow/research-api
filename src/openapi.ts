@@ -60,7 +60,10 @@ export const openApiSpec = {
       get: { operationId: "listResearchTasks", summary: "List configured research tasks and latest run state", responses: { "200": { description: "Tasks" } } },
       post: { operationId: "createResearchTask", summary: "Configure a source, query, and collection task", responses: { "201": { description: "Created" } } }
     },
-    "/v1/projects/{projectId}/collection-specs/{specId}": { patch: { operationId: "updateResearchTask", summary: "Update a research task", responses: { "200": { description: "Updated" } } } },
+    "/v1/projects/{projectId}/collection-specs/{specId}": {
+      patch: { operationId: "updateResearchTask", summary: "Update a research task", responses: { "200": { description: "Updated" } } },
+      delete: { operationId: "deleteResearchTask", summary: "Permanently delete a research task after exact-name confirmation", responses: { "200": { description: "Deleted; collected artifacts retained" }, "403": { description: "Workspace administrator required" }, "409": { description: "Confirmation mismatch or active run" } } }
+    },
     "/v1/projects/{projectId}/collection-specs/{specId}/runs": { post: { operationId: "queueCollectionRun", summary: "Queue a collection run", responses: { "202": { description: "Queued" } } } },
     "/v1/projects/{projectId}/runs": { get: { operationId: "listCollectionRuns", summary: "List collection runs", responses: { "200": { description: "Runs" } } } },
     "/v1/projects/{projectId}/artifacts": { get: { operationId: "listArtifacts", summary: "List collected artifacts and latest analysis", responses: { "200": { description: "Artifacts" } } } },

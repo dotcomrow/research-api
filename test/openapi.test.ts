@@ -50,3 +50,9 @@ test("paged research feeds expose the finding detail operation used for on-deman
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/opportunities/{opportunityId}"].get.operationId, "getOpportunity");
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/questions"].get.operationId, "listQuestions");
 });
+
+test("collection tasks expose stable edit and delete operations", () => {
+  const taskPath = openApiSpec.paths["/v1/projects/{projectId}/collection-specs/{specId}"];
+  assert.equal(taskPath.patch.operationId, "updateResearchTask");
+  assert.equal(taskPath.delete.operationId, "deleteResearchTask");
+});

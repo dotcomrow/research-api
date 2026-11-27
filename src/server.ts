@@ -1068,6 +1068,80 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
   res.json({ task });
 });
 
+const deleteTaskInput = z.object({ confirmation: z.string().min(1).max(160) });
+
+app.delete("/v1/projects/:projectId/collection-specs/:specId", async (req, res) => {
+  const input = deleteTaskInput.parse(req.body);
+  const result = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    const existing = await client.query<{
+      id: string;
+      name: string;
+      search_query_id: string | null;
+      source_connection_id: string;
+      run_count: string;
+      active_run_count: string;
+      artifact_count: string;
+    }>(
+      `SELECT cs.id, cs.name, cs.search_query_id, cs.source_connection_id,
+              count(DISTINCT cr.id)::text AS run_count,
+              count(DISTINCT cr.id) FILTER (WHERE cr.status IN ('queued','running'))::text AS active_run_count,
+              count(DISTINCT a.id)::text AS artifact_count
+       FROM research.collection_specs cs
+       LEFT JOIN research.collection_runs cr ON cr.collection_spec_id = cs.id
+       LEFT JOIN research.artifacts a ON a.collection_run_id = cr.id
+       WHERE cs.id = $1 AND cs.project_id = $2
+       GROUP BY cs.id, cs.name, cs.search_query_id, cs.source_connection_id`,
+      [req.params.specId, req.params.projectId]
+    );
+    if (existing.rowCount !== 1) return null;
+    const task = existing.rows[0]!;
+    if (input.confirmation !== task.name) {
+      throw Object.assign(new Error("collection_task_name_confirmation_mismatch"), { statusCode: 409 });
+    }
+    if (Number(task.active_run_count) > 0) {
+      throw Object.assign(new Error("collection_task_has_active_run"), { statusCode: 409 });
+    }
+    const impact = {
+      task_id: task.id,
+      task_name: task.name,
+      run_count: Number(task.run_count),
+      artifact_count: Number(task.artifact_count),
+    };
+    await recordAction(client, req, {
+      actionKey: "collection_spec.delete",
+      resourceType: "collection_spec",
+      resourceId: task.id,
+      projectId: req.params.projectId,
+      status: "succeeded",
+      metadata: { impact, artifacts_retained: true }
+    });
+    await client.query("DELETE FROM research.collection_specs WHERE id = $1", [task.id]);
+    const removedQuery = task.search_query_id ? (await client.query(
+      `DELETE FROM research.search_queries sq
+       WHERE sq.id = $1
+         AND NOT EXISTS (SELECT 1 FROM research.collection_specs cs WHERE cs.search_query_id = sq.id)`,
+      [task.search_query_id]
+    )).rowCount ?? 0 : 0;
+    const removedConnection = (await client.query(
+      `DELETE FROM research.source_connections sc
+       WHERE sc.id = $1
+         AND NOT EXISTS (SELECT 1 FROM research.collection_specs cs WHERE cs.source_connection_id = sc.id)
+         AND NOT EXISTS (SELECT 1 FROM research.artifacts a WHERE a.source_connection_id = sc.id)`,
+      [task.source_connection_id]
+    )).rowCount ?? 0;
+    return { impact, removedQuery, removedConnection };
+  });
+  if (!result) return res.status(404).json({ error: "collection_spec_not_found" });
+  res.json({
+    deletedTaskId: result.impact.task_id,
+    impact: result.impact,
+    artifactsRetained: true,
+    orphanedQueryRemoved: result.removedQuery === 1,
+    orphanedSourceConnectionRemoved: result.removedConnection === 1,
+  });
+});
+
 app.get("/v1/projects/:projectId/runs", async (req, res) => {
   const limit = z.coerce.number().int().min(1).max(200).default(50).parse(req.query.limit);
   const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
