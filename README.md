@@ -49,6 +49,12 @@ for its selected sources and exposes its durable URL frontier for operational
 visibility. The program model is source-neutral; Apple App Store and Hacker News
 are the first structured sources, while public-web seeds can expand by links.
 
+Task source configuration also supports JSON, XML, and plain-text public API
+responses; authenticated websites; supplied or remotely generated video
+transcripts; and an optional user-scoped OpenWebUI extraction prompt. Credential
+references are restricted to flat `secret/research-api-*` or
+`secret/research-source-*` Vault paths whose single key is named `value`.
+
 ## Validate
 
 ```sh

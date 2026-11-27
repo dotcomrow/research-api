@@ -58,7 +58,7 @@ export const openApiSpec = {
     "/v1/projects/{projectId}/concepts": { get: { operationId: "listConcepts", summary: "Concept popularity", responses: { "200": { description: "Concepts" } } } },
     "/v1/projects/{projectId}/sources": {
       get: { operationId: "listResearchTasks", summary: "List configured research tasks and latest run state", responses: { "200": { description: "Tasks" } } },
-      post: { operationId: "createResearchTask", summary: "Configure a source, including flexible REST or GraphQL APIs with Vault credential references", responses: { "201": { description: "Created" } } }
+      post: { operationId: "createResearchTask", summary: "Configure text, authenticated web, JSON/XML/plain-text API, video transcript, and optional OpenWebUI extraction sources", responses: { "201": { description: "Created" } } }
     },
     "/v1/projects/{projectId}/collection-specs/{specId}": {
       patch: { operationId: "updateResearchTask", summary: "Update a research task and its source configuration", responses: { "200": { description: "Updated" } } },

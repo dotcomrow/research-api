@@ -548,7 +548,7 @@ app.post("/v1/projects/:projectId/policy-re-evaluations", async (req, res) => {
 app.get("/v1/source-types", async (req, res) => {
   const sourceTypes = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT source_type_key, category, name, auth_type, enabled_by_default, capabilities, policy,
-            source_type_key IN ('manual-note','public-web','public-api','rss-atom','apple-app-store','hacker-news') AS connector_available
+            source_type_key IN ('manual-note','public-web','public-api','public-video','rss-atom','apple-app-store','hacker-news') AS connector_available
      FROM research.source_types ORDER BY category, name`));
   res.json({ sourceTypes });
 });
@@ -938,23 +938,31 @@ app.get("/v1/projects/:projectId/programs/:programId/frontier", async (req, res)
   });
 });
 
-const flatApiCredentialRef = z.string().regex(/^secret\/research-api-[A-Za-z0-9_-]+$/, "credential reference must use secret/research-api-<name>");
+const flatCredentialRef = z.string().regex(/^secret\/(?:research-api|research-source)-[A-Za-z0-9_-]+$/, "credential reference must use a flat secret/research-api-<name> or secret/research-source-<name> path");
+const sourceAuthenticationInput = z.object({
+  type: z.enum(["none", "bearer", "api-key", "basic", "oauth2-client-credentials"]),
+  api_key_name: z.string().max(160).optional(),
+  api_key_location: z.enum(["header", "query"]).optional(),
+  username: z.string().max(500).optional(),
+  token_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://"), "token URL must use HTTP or HTTPS").optional(),
+  client_id: z.string().max(500).optional(),
+  scopes: z.string().max(2000).optional(),
+  audience: z.string().max(2000).optional()
+}).default({ type: "none" });
+const aiExtractionInput = z.object({
+  enabled: z.boolean(),
+  prompt: z.string().max(12000).default(""),
+  output_format: z.enum(["text", "json"]).default("text"),
+  json_schema: z.record(z.string(), z.unknown()).default({})
+}).optional();
 const publicApiConfigurationInput = z.object({
   endpoint: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://"), "endpoint must use HTTP or HTTPS"),
   protocol: z.enum(["rest", "graphql"]),
+  response_format: z.enum(["auto", "json", "xml", "text"]).default("auto"),
   method: z.enum(["GET", "POST", "PUT", "PATCH"]),
   headers: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
   query_parameters: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
-  auth: z.object({
-    type: z.enum(["none", "bearer", "api-key", "basic", "oauth2-client-credentials"]),
-    api_key_name: z.string().max(160).optional(),
-    api_key_location: z.enum(["header", "query"]).optional(),
-    username: z.string().max(500).optional(),
-    token_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://"), "token URL must use HTTP or HTTPS").optional(),
-    client_id: z.string().max(500).optional(),
-    scopes: z.string().max(2000).optional(),
-    audience: z.string().max(2000).optional()
-  }),
+  auth: sourceAuthenticationInput,
   pagination: z.object({
     type: z.enum(["none", "page", "offset", "cursor"]),
     page_parameter: z.string().max(160).optional(),
@@ -976,21 +984,84 @@ const publicApiQueryDefinitionInput = z.object({
     content_path: z.string().max(500).default(""), published_at_path: z.string().max(500).default("")
   }),
   response_schema: z.record(z.string(), z.unknown()).default({})
+  ,ai_extraction: aiExtractionInput
 }).passthrough();
+
+const publicWebConfigurationInput = z.object({
+  url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://")),
+  headers: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
+  auth: sourceAuthenticationInput
+}).passthrough();
+const publicWebQueryDefinitionInput = z.object({
+  urls: z.array(z.string().url()).min(1).max(50),
+  ai_extraction: aiExtractionInput
+}).passthrough();
+const publicVideoConfigurationInput = z.object({
+  video_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://")),
+  transcript_mode: z.enum(["provided", "transcript-url", "transcription-api", "openwebui"]),
+  transcript_endpoint: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://")).optional(),
+  headers: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
+  auth: sourceAuthenticationInput
+}).passthrough();
+const publicVideoQueryDefinitionInput = z.object({
+  title: z.string().max(500).optional(),
+  transcript: z.string().max(2_000_000).optional(),
+  transcript_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://")).optional(),
+  transcript_response_format: z.enum(["auto", "json", "xml", "text"]).default("auto"),
+  transcript_text_path: z.string().max(500).default("text"),
+  language: z.string().max(80).optional(),
+  ai_extraction: aiExtractionInput
+}).passthrough();
+
+function validateAiExtraction(definition: Record<string, unknown>): void {
+  const extraction = aiExtractionInput.parse(definition.ai_extraction);
+  if (extraction?.enabled && !extraction.prompt.trim()) throw Object.assign(new Error("ai_extraction_prompt_required"), { statusCode: 400 });
+}
+
+function validateSourceAuthentication(configuration: { headers: Record<string, string | number | boolean>; auth: z.infer<typeof sourceAuthenticationInput> }, credentialRef: string | null | undefined): void {
+  const forbidden = Object.keys(configuration.headers).find((key) => ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"].includes(key.toLowerCase()));
+  if (forbidden) throw Object.assign(new Error(`${forbidden} must be supplied through Vault-backed authentication`), { statusCode: 400 });
+  if (configuration.auth.type === "none" && credentialRef) throw Object.assign(new Error("credential_reference_requires_authentication"), { statusCode: 400 });
+  if (configuration.auth.type !== "none") {
+    flatCredentialRef.parse(credentialRef);
+    if (configuration.auth.type === "api-key" && !configuration.auth.api_key_name?.trim()) throw Object.assign(new Error("api_key_name_required"), { statusCode: 400 });
+    if (configuration.auth.type === "basic" && !configuration.auth.username?.trim()) throw Object.assign(new Error("basic_username_required"), { statusCode: 400 });
+    if (configuration.auth.type === "oauth2-client-credentials" && (!configuration.auth.token_url || !configuration.auth.client_id?.trim())) throw Object.assign(new Error("oauth_token_url_and_client_id_required"), { statusCode: 400 });
+  }
+}
 
 function validatePublicApiSource(configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
   const parsed = publicApiConfigurationInput.parse(configuration);
   const definition = publicApiQueryDefinitionInput.parse(queryDefinition);
-  const forbidden = Object.keys(parsed.headers).find((key) => ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"].includes(key.toLowerCase()));
-  if (forbidden) throw Object.assign(new Error(`${forbidden} must be supplied through Vault-backed authentication`), { statusCode: 400 });
   if (parsed.protocol === "graphql" && !definition.graphql_query.trim()) throw Object.assign(new Error("graphql_query_required"), { statusCode: 400 });
-  if (parsed.auth.type === "none" && credentialRef) throw Object.assign(new Error("credential_reference_requires_authentication"), { statusCode: 400 });
-  if (parsed.auth.type !== "none") {
-    flatApiCredentialRef.parse(credentialRef);
-    if (parsed.auth.type === "api-key" && !parsed.auth.api_key_name?.trim()) throw Object.assign(new Error("api_key_name_required"), { statusCode: 400 });
-    if (parsed.auth.type === "basic" && !parsed.auth.username?.trim()) throw Object.assign(new Error("basic_username_required"), { statusCode: 400 });
-    if (parsed.auth.type === "oauth2-client-credentials" && (!parsed.auth.token_url || !parsed.auth.client_id?.trim())) throw Object.assign(new Error("oauth_token_url_and_client_id_required"), { statusCode: 400 });
-  }
+  if (parsed.protocol === "graphql" && parsed.response_format !== "auto" && parsed.response_format !== "json") throw Object.assign(new Error("graphql_response_format_must_be_json"), { statusCode: 400 });
+  validateSourceAuthentication(parsed, credentialRef);
+  validateAiExtraction(queryDefinition);
+}
+
+function validatePublicWebSource(configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
+  const parsed = publicWebConfigurationInput.parse(configuration);
+  publicWebQueryDefinitionInput.parse(queryDefinition);
+  validateSourceAuthentication(parsed, credentialRef);
+  validateAiExtraction(queryDefinition);
+}
+
+function validatePublicVideoSource(configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
+  const parsed = publicVideoConfigurationInput.parse(configuration);
+  const definition = publicVideoQueryDefinitionInput.parse(queryDefinition);
+  if (parsed.transcript_mode === "provided" && !definition.transcript?.trim()) throw Object.assign(new Error("provided_transcript_required"), { statusCode: 400 });
+  if (parsed.transcript_mode === "transcript-url" && !definition.transcript_url) throw Object.assign(new Error("transcript_url_required"), { statusCode: 400 });
+  if (parsed.transcript_mode === "transcription-api" && !parsed.transcript_endpoint) throw Object.assign(new Error("transcription_endpoint_required"), { statusCode: 400 });
+  if (parsed.transcript_mode === "openwebui" && parsed.auth.type !== "none") throw Object.assign(new Error("openwebui_transcription_uses_user_identity"), { statusCode: 400 });
+  validateSourceAuthentication(parsed, credentialRef);
+  validateAiExtraction(queryDefinition);
+}
+
+function validateSource(sourceTypeKey: string, configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
+  if (sourceTypeKey === "public-api") validatePublicApiSource(configuration, queryDefinition, credentialRef);
+  if (sourceTypeKey === "public-web") validatePublicWebSource(configuration, queryDefinition, credentialRef);
+  if (sourceTypeKey === "public-video") validatePublicVideoSource(configuration, queryDefinition, credentialRef);
+  if (!["public-api", "public-web", "public-video"].includes(sourceTypeKey)) validateAiExtraction(queryDefinition);
 }
 
 const sourceInput = z.object({
@@ -1009,7 +1080,7 @@ const sourceInput = z.object({
 
 app.post("/v1/projects/:projectId/sources", async (req, res) => {
   const input = sourceInput.parse(req.body);
-  if (input.sourceTypeKey === "public-api") validatePublicApiSource(input.configuration, input.queryDefinition, input.credentialRef);
+  validateSource(input.sourceTypeKey, input.configuration, input.queryDefinition, input.credentialRef);
   const actorPrincipalId = requestPrincipal(req);
   const result = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
@@ -1099,11 +1170,11 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
       [req.params.specId, req.params.projectId]);
     if (existing.rowCount !== 1) return null;
     const current = existing.rows[0]!;
-    if (current.source_type_key === "public-api" && (
+    if ((["public-api", "public-web", "public-video"] as string[]).includes(current.source_type_key) && (
       input.connectionConfiguration !== undefined || input.queryDefinition !== undefined
       || input.credentialRef !== undefined || input.queryText !== undefined
     )) {
-      validatePublicApiSource(
+      validateSource(current.source_type_key,
         input.connectionConfiguration ?? current.configuration ?? {},
         input.queryDefinition ?? current.query_definition ?? {},
         input.credentialRef !== undefined ? input.credentialRef : current.credential_ref

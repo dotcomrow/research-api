@@ -58,8 +58,10 @@ test("collection tasks expose stable edit and delete operations", () => {
   assert.equal(taskPath.delete.operationId, "deleteResearchTask");
 });
 
-test("collection task creation documents flexible public APIs and Vault references", () => {
+test("collection task creation documents flexible APIs, authenticated web, video, and AI extraction", () => {
   const operation = openApiSpec.paths["/v1/projects/{projectId}/sources"]?.post;
-  assert.match(operation?.summary ?? "", /REST or GraphQL/);
-  assert.match(operation?.summary ?? "", /Vault credential references/);
+  assert.match(operation?.summary ?? "", /JSON\/XML\/plain-text API/);
+  assert.match(operation?.summary ?? "", /authenticated web/);
+  assert.match(operation?.summary ?? "", /video transcript/);
+  assert.match(operation?.summary ?? "", /OpenWebUI extraction/);
 });
