@@ -43,6 +43,7 @@ test("investigation and continuous-research operations retain the action names u
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs"].post.operationId, "createResearchProgram");
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}"].patch.operationId, "updateResearchProgram");
   assert.equal(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}/frontier"].get.operationId, "listDiscoveryFrontier");
+  assert.match(openApiSpec.paths["/v1/projects/{projectId}/programs/{programId}/frontier"].get.summary, /paginated/i);
 });
 
 test("paged research feeds expose the finding detail operation used for on-demand evidence", () => {
@@ -55,4 +56,10 @@ test("collection tasks expose stable edit and delete operations", () => {
   const taskPath = openApiSpec.paths["/v1/projects/{projectId}/collection-specs/{specId}"];
   assert.equal(taskPath.patch.operationId, "updateResearchTask");
   assert.equal(taskPath.delete.operationId, "deleteResearchTask");
+});
+
+test("collection task creation documents flexible public APIs and Vault references", () => {
+  const operation = openApiSpec.paths["/v1/projects/{projectId}/sources"]?.post;
+  assert.match(operation?.summary ?? "", /REST or GraphQL/);
+  assert.match(operation?.summary ?? "", /Vault credential references/);
 });

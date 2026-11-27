@@ -909,17 +909,89 @@ app.patch("/v1/projects/:projectId/programs/:programId", async (req, res) => {
 });
 
 app.get("/v1/projects/:projectId/programs/:programId/frontier", async (req, res) => {
-  const limit = z.coerce.number().int().min(1).max(500).default(100).parse(req.query.limit);
-  const frontier = await withWorkspace(req.workspaceId!, (client) => rows(client,
-    `SELECT id, parent_frontier_id, canonical_url, depth, priority, status, attempts,
-            last_http_status, last_content_sha256, last_fetched_at, next_fetch_at,
-            discovered_from, metadata, error_summary, created_at, updated_at
-     FROM research.discovery_frontier
-     WHERE project_id = $1 AND program_id = $2
-     ORDER BY priority DESC, next_fetch_at, created_at DESC LIMIT $3`,
-    [req.params.projectId, req.params.programId, limit]));
-  res.json({ frontier });
+  const limit = z.coerce.number().int().min(1).max(100).default(10).parse(req.query.limit);
+  const offset = z.coerce.number().int().min(0).default(0).parse(req.query.offset);
+  const result = await withWorkspace(req.workspaceId!, async (client) => {
+    const [summary] = await rows<{ total: number; pending: number; indexed: number; failed: number }>(client,
+      `SELECT count(*)::int AS total,
+              count(*) FILTER (WHERE status IN ('discovered','queued','retry'))::int AS pending,
+              count(*) FILTER (WHERE status IN ('fetched','indexed'))::int AS indexed,
+              count(*) FILTER (WHERE status = 'failed')::int AS failed
+       FROM research.discovery_frontier
+       WHERE project_id = $1 AND program_id = $2`,
+      [req.params.projectId, req.params.programId]);
+    const frontier = await rows(client,
+      `SELECT id, parent_frontier_id, canonical_url, depth, priority, status, attempts,
+              last_http_status, last_content_sha256, last_fetched_at, next_fetch_at,
+              discovered_from, metadata, error_summary, created_at, updated_at
+       FROM research.discovery_frontier
+       WHERE project_id = $1 AND program_id = $2
+       ORDER BY priority DESC, next_fetch_at, created_at DESC, id
+       LIMIT $3 OFFSET $4`,
+      [req.params.projectId, req.params.programId, limit + 1, offset]);
+    return { summary: summary ?? { total: 0, pending: 0, indexed: 0, failed: 0 }, frontier };
+  });
+  res.json({
+    frontier: result.frontier.slice(0, limit),
+    summary: result.summary,
+    pagination: { limit, offset, hasMore: result.frontier.length > limit, total: result.summary.total }
+  });
 });
+
+const flatApiCredentialRef = z.string().regex(/^secret\/research-api-[A-Za-z0-9_-]+$/, "credential reference must use secret/research-api-<name>");
+const publicApiConfigurationInput = z.object({
+  endpoint: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://"), "endpoint must use HTTP or HTTPS"),
+  protocol: z.enum(["rest", "graphql"]),
+  method: z.enum(["GET", "POST", "PUT", "PATCH"]),
+  headers: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
+  query_parameters: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
+  auth: z.object({
+    type: z.enum(["none", "bearer", "api-key", "basic", "oauth2-client-credentials"]),
+    api_key_name: z.string().max(160).optional(),
+    api_key_location: z.enum(["header", "query"]).optional(),
+    username: z.string().max(500).optional(),
+    token_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://"), "token URL must use HTTP or HTTPS").optional(),
+    client_id: z.string().max(500).optional(),
+    scopes: z.string().max(2000).optional(),
+    audience: z.string().max(2000).optional()
+  }),
+  pagination: z.object({
+    type: z.enum(["none", "page", "offset", "cursor"]),
+    page_parameter: z.string().max(160).optional(),
+    page_size_parameter: z.string().max(160).optional(),
+    cursor_parameter: z.string().max(160).optional(),
+    next_cursor_path: z.string().max(500).optional(),
+    page_size: z.number().int().min(1).max(500),
+    max_pages: z.number().int().min(1).max(20)
+  }),
+  rate_limit: z.object({ delay_ms: z.number().int().min(0).max(10000) })
+}).passthrough();
+const publicApiQueryDefinitionInput = z.object({
+  request_body: z.record(z.string(), z.unknown()).default({}),
+  graphql_query: z.string().max(8000).default(""),
+  variables: z.record(z.string(), z.unknown()).default({}),
+  response: z.object({
+    records_path: z.string().max(500).default(""), id_path: z.string().max(500).default(""),
+    title_path: z.string().max(500).default(""), url_path: z.string().max(500).default(""),
+    content_path: z.string().max(500).default(""), published_at_path: z.string().max(500).default("")
+  }),
+  response_schema: z.record(z.string(), z.unknown()).default({})
+}).passthrough();
+
+function validatePublicApiSource(configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
+  const parsed = publicApiConfigurationInput.parse(configuration);
+  const definition = publicApiQueryDefinitionInput.parse(queryDefinition);
+  const forbidden = Object.keys(parsed.headers).find((key) => ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"].includes(key.toLowerCase()));
+  if (forbidden) throw Object.assign(new Error(`${forbidden} must be supplied through Vault-backed authentication`), { statusCode: 400 });
+  if (parsed.protocol === "graphql" && !definition.graphql_query.trim()) throw Object.assign(new Error("graphql_query_required"), { statusCode: 400 });
+  if (parsed.auth.type === "none" && credentialRef) throw Object.assign(new Error("credential_reference_requires_authentication"), { statusCode: 400 });
+  if (parsed.auth.type !== "none") {
+    flatApiCredentialRef.parse(credentialRef);
+    if (parsed.auth.type === "api-key" && !parsed.auth.api_key_name?.trim()) throw Object.assign(new Error("api_key_name_required"), { statusCode: 400 });
+    if (parsed.auth.type === "basic" && !parsed.auth.username?.trim()) throw Object.assign(new Error("basic_username_required"), { statusCode: 400 });
+    if (parsed.auth.type === "oauth2-client-credentials" && (!parsed.auth.token_url || !parsed.auth.client_id?.trim())) throw Object.assign(new Error("oauth_token_url_and_client_id_required"), { statusCode: 400 });
+  }
+}
 
 const sourceInput = z.object({
   sourceTypeKey: z.string().min(1),
@@ -937,6 +1009,7 @@ const sourceInput = z.object({
 
 app.post("/v1/projects/:projectId/sources", async (req, res) => {
   const input = sourceInput.parse(req.body);
+  if (input.sourceTypeKey === "public-api") validatePublicApiSource(input.configuration, input.queryDefinition, input.credentialRef);
   const actorPrincipalId = requestPrincipal(req);
   const result = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
@@ -980,7 +1053,7 @@ app.get("/v1/projects/:projectId/sources", async (req, res) => {
             cs.schedule_type, cs.schedule_expression, cs.schedule_timezone, cs.next_run_at,
             cs.created_at, cs.updated_at,
             sc.id AS source_connection_id, sc.source_type_key, sc.connection_key,
-            sc.name AS source_name, sc.status AS source_status, sc.configuration AS connection_configuration,
+            sc.name AS source_name, sc.status AS source_status, sc.credential_ref, sc.configuration AS connection_configuration,
             sq.id AS query_id, sq.query_key, sq.query_text, sq.query_definition,
             latest.id AS latest_run_id, latest.status AS latest_run_status,
             latest.requested_at AS latest_run_requested_at, latest.finished_at AS latest_run_finished_at,
@@ -1009,6 +1082,7 @@ const taskUpdateInput = z.object({
   scheduleTimezone: z.string().max(80).optional(),
   queryText: z.string().max(8000).nullable().optional(),
   queryDefinition: z.record(z.string(), z.unknown()).optional(),
+  credentialRef: z.string().max(500).nullable().optional(),
   connectionConfiguration: z.record(z.string(), z.unknown()).optional()
 }).refine((value) => Object.keys(value).length > 0, { message: "at_least_one_update_required" });
 
@@ -1016,11 +1090,25 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
   const input = taskUpdateInput.parse(req.body);
   const task = await withWorkspace(req.workspaceId!, async (client) => {
     const existing = await client.query(
-      `SELECT cs.id, cs.search_query_id, cs.source_connection_id
-       FROM research.collection_specs cs WHERE cs.id = $1 AND cs.project_id = $2`,
+      `SELECT cs.id, cs.search_query_id, cs.source_connection_id,
+              sc.source_type_key, sc.configuration, sc.credential_ref, sq.query_definition
+       FROM research.collection_specs cs
+       JOIN research.source_connections sc ON sc.id = cs.source_connection_id
+       LEFT JOIN research.search_queries sq ON sq.id = cs.search_query_id
+       WHERE cs.id = $1 AND cs.project_id = $2`,
       [req.params.specId, req.params.projectId]);
     if (existing.rowCount !== 1) return null;
     const current = existing.rows[0]!;
+    if (current.source_type_key === "public-api" && (
+      input.connectionConfiguration !== undefined || input.queryDefinition !== undefined
+      || input.credentialRef !== undefined || input.queryText !== undefined
+    )) {
+      validatePublicApiSource(
+        input.connectionConfiguration ?? current.configuration ?? {},
+        input.queryDefinition ?? current.query_definition ?? {},
+        input.credentialRef !== undefined ? input.credentialRef : current.credential_ref
+      );
+    }
     await client.query(
       `UPDATE research.collection_specs SET
          name = COALESCE($2, name),
@@ -1046,10 +1134,14 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
          WHERE id = $1`,
         [current.search_query_id, input.queryText !== undefined, input.queryText ?? null, input.queryDefinition ?? null]);
     }
-    if (input.connectionConfiguration !== undefined) {
+    if (input.connectionConfiguration !== undefined || input.credentialRef !== undefined) {
       await client.query(
-        `UPDATE research.source_connections SET configuration = $2, updated_at = now()
-         WHERE id = $1`, [current.source_connection_id, input.connectionConfiguration]);
+        `UPDATE research.source_connections SET
+           configuration = COALESCE($2, configuration),
+           credential_ref = CASE WHEN $3 THEN $4 ELSE credential_ref END,
+           updated_at = now()
+         WHERE id = $1`, [current.source_connection_id, input.connectionConfiguration ?? null,
+         input.credentialRef !== undefined, input.credentialRef ?? null]);
     }
     const [updated] = await rows(client,
       `SELECT id AS task_id, spec_key, name, status, schedule_type, schedule_expression,
