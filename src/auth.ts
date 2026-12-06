@@ -1,6 +1,9 @@
 import type { NextFunction, Request, Response } from "express";
 import { createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from "jose";
 import { config } from "./config.js";
+import { membershipRoles } from "./membership.js";
+
+export { membershipRoles } from "./membership.js";
 
 declare global {
   namespace Express {
@@ -31,24 +34,6 @@ export function principalSubject(identity: { subject: string }): string {
 export function stableIdentityId(claims: JWTPayload): string | null {
   const value = claims.suncoast_identity_id;
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function addRoleValues(value: unknown, roles: Set<string>): void {
-  if (!Array.isArray(value)) return;
-  for (const entry of value) {
-    if (typeof entry === "string" && entry.trim()) roles.add(entry.trim().toLowerCase());
-  }
-}
-
-export function membershipRoles(claims: JWTPayload): Set<string> {
-  const roles = new Set<string>();
-  addRoleValues(claims.suncoast_roles, roles);
-  addRoleValues(claims.suncoastRoles, roles);
-  const suncoast = claims.suncoast;
-  if (suncoast && typeof suncoast === "object" && !Array.isArray(suncoast)) {
-    addRoleValues((suncoast as Record<string, unknown>).roles, roles);
-  }
-  return roles;
 }
 
 export function hasRequiredMembershipRole(claims: JWTPayload, requiredRole: string): boolean {

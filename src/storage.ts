@@ -1,7 +1,31 @@
 import type { PoolClient } from "pg";
+import type { JWTPayload } from "jose";
+import { membershipRoles } from "./membership.js";
 
-const DEFAULT_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_WARNING_PERCENT = 80;
+const GIBIBYTE = 1024 * 1024 * 1024;
+
+export const STORAGE_ENTITLEMENTS = [
+  { role: "suncoast-research-storage-10gb", planKey: "storage-10gb", planName: "10 GB", quotaBytes: 10 * GIBIBYTE },
+  { role: "suncoast-research-storage-5gb", planKey: "storage-5gb", planName: "5 GB", quotaBytes: 5 * GIBIBYTE },
+  { role: "suncoast-research-storage-1gb", planKey: "storage-1gb", planName: "1 GB", quotaBytes: GIBIBYTE },
+] as const;
+
+export type StorageEntitlement = {
+  planKey: string;
+  planName: string;
+  quotaBytes: number;
+  entitlementRole: string | null;
+  entitlementStatus: "assigned" | "missing";
+};
+
+export function resolveStorageEntitlement(claims: JWTPayload): StorageEntitlement {
+  const roles = membershipRoles(claims);
+  const tier = STORAGE_ENTITLEMENTS.find((candidate) => roles.has(candidate.role));
+  return tier
+    ? { ...tier, entitlementRole: tier.role, entitlementStatus: "assigned" }
+    : { planKey: "unassigned", planName: "No tier assigned", quotaBytes: 0, entitlementRole: null, entitlementStatus: "missing" };
+}
 
 export type StorageUsageCategory = {
   key: string;
@@ -12,13 +36,16 @@ export type StorageUsageCategory = {
 export type WorkspaceStorageUsage = {
   workspaceId: string;
   planKey: string;
+  planName: string;
   quotaBytes: number;
+  entitlementRole: string | null;
+  entitlementStatus: "assigned" | "missing";
   usedBytes: number;
   availableBytes: number;
   usedPercent: number;
   warningPercent: number;
   enforcementMode: "observe" | "warn" | "block";
-  state: "ok" | "warning" | "limit_reached";
+  state: "ok" | "warning" | "limit_reached" | "unassigned";
   categories: StorageUsageCategory[];
   unmeteredExternalObjects: number;
   calculatedAt: string;
@@ -32,7 +59,29 @@ function finiteNumber(value: unknown): number {
 export async function getWorkspaceStorageUsage(
   client: PoolClient,
   workspaceId: string,
+  principalId: string,
+  claims: JWTPayload,
 ): Promise<WorkspaceStorageUsage> {
+  const membership = await client.query<{ workspace_role: string }>(
+    `SELECT workspace_role FROM research.workspace_principals
+     WHERE workspace_id = $1 AND subject_type = 'user' AND subject_id = $2 AND status = 'active'`,
+    [workspaceId, principalId],
+  );
+  if (membership.rows[0]?.workspace_role === "owner") {
+    const entitlement = resolveStorageEntitlement(claims);
+    await client.query(
+      `INSERT INTO research.workspace_storage_limits
+        (workspace_id, plan_key, quota_bytes, entitlement_role, entitlement_synced_at, configured_by)
+       VALUES ($1,$2,$3,$4,now(),$5)
+       ON CONFLICT (workspace_id) DO UPDATE SET
+         plan_key = EXCLUDED.plan_key,
+         quota_bytes = EXCLUDED.quota_bytes,
+         entitlement_role = EXCLUDED.entitlement_role,
+         entitlement_synced_at = now(),
+         configured_by = EXCLUDED.configured_by`,
+      [workspaceId, entitlement.planKey, entitlement.quotaBytes, entitlement.entitlementRole, principalId],
+    );
+  }
   const [usageResult, limitResult, externalResult] = await Promise.all([
     client.query<{ category: string; bytes: string; record_count: string }>(
       `SELECT category, bytes::text, record_count::text
@@ -42,10 +91,11 @@ export async function getWorkspaceStorageUsage(
     client.query<{
       plan_key: string;
       quota_bytes: string;
+      entitlement_role: string | null;
       warning_percent: number;
       enforcement_mode: "observe" | "warn" | "block";
     }>(
-      `SELECT plan_key, quota_bytes::text, warning_percent, enforcement_mode
+      `SELECT plan_key, quota_bytes::text, entitlement_role, warning_percent, enforcement_mode
        FROM research.workspace_storage_limits
        WHERE workspace_id = $1`,
       [workspaceId],
@@ -71,10 +121,14 @@ export async function getWorkspaceStorageUsage(
   }));
   const usedBytes = categories.reduce((total, category) => total + category.bytes, 0);
   const configured = limitResult.rows[0];
-  const quotaBytes = finiteNumber(configured?.quota_bytes) || DEFAULT_QUOTA_BYTES;
+  const quotaBytes = finiteNumber(configured?.quota_bytes);
   const warningPercent = configured?.warning_percent ?? DEFAULT_WARNING_PERCENT;
-  const usedPercent = quotaBytes > 0 ? Math.min(100, (usedBytes / quotaBytes) * 100) : 100;
-  const state = usedBytes >= quotaBytes
+  const entitlement = STORAGE_ENTITLEMENTS.find((candidate) => candidate.planKey === configured?.plan_key);
+  const entitlementStatus = entitlement ? "assigned" : "missing";
+  const usedPercent = quotaBytes > 0 ? Math.min(100, (usedBytes / quotaBytes) * 100) : 0;
+  const state = entitlementStatus === "missing"
+    ? "unassigned"
+    : usedBytes >= quotaBytes
     ? "limit_reached"
     : usedPercent >= warningPercent
       ? "warning"
@@ -82,8 +136,11 @@ export async function getWorkspaceStorageUsage(
 
   return {
     workspaceId,
-    planKey: configured?.plan_key ?? "preview",
+    planKey: configured?.plan_key ?? "unassigned",
+    planName: entitlement?.planName ?? "No tier assigned",
     quotaBytes,
+    entitlementRole: configured?.entitlement_role ?? null,
+    entitlementStatus,
     usedBytes,
     availableBytes: Math.max(0, quotaBytes - usedBytes),
     usedPercent,

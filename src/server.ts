@@ -15,7 +15,7 @@ import {
 import { openApiSpec } from "./openapi.js";
 import { jsonbParameter } from "./sql.js";
 import { resolveArtifactInvestigationTarget, type InvestigationTargetResolution } from "./investigation.js";
-import { getWorkspaceStorageUsage, previewCleanupRule } from "./storage.js";
+import { getWorkspaceStorageUsage, previewCleanupRule, resolveStorageEntitlement, STORAGE_ENTITLEMENTS } from "./storage.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -33,6 +33,25 @@ app.get("/readyz", async (_req, res) => {
 });
 app.get("/openapi.json", (_req, res) => res.json(openApiSpec));
 app.use("/v1", authenticate);
+app.get("/v1/storage/entitlement", (req, res) => {
+  const entitlement = resolveStorageEntitlement(req.identity!.claims);
+  res.json({
+    entitlement,
+    requiredStorageRoles: STORAGE_ENTITLEMENTS.map((tier) => tier.role),
+  });
+});
+app.use("/v1", (req, res, next) => {
+  const entitlement = resolveStorageEntitlement(req.identity!.claims);
+  if (entitlement.entitlementStatus === "missing") {
+    res.status(403).json({
+      error: "storage_tier_membership_required",
+      message: "A Research storage subscription group is required.",
+      required_storage_roles: STORAGE_ENTITLEMENTS.map((tier) => tier.role),
+    });
+    return;
+  }
+  next();
+});
 
 function requestPrincipal(req: Request): string {
   if (!req.identity) throw Object.assign(new Error("authenticated_identity_required"), { statusCode: 401 });
@@ -291,7 +310,7 @@ const cleanupRuleInput = z.object({
 
 app.get("/v1/storage/usage", async (req, res) => {
   const usage = await withWorkspace(req.workspaceId!, (client) =>
-    getWorkspaceStorageUsage(client, req.workspaceId!));
+    getWorkspaceStorageUsage(client, req.workspaceId!, requestPrincipal(req), req.identity!.claims));
   res.json({
     usage,
     accounting: {

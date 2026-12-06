@@ -1,11 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { PoolClient } from "pg";
-import { getWorkspaceStorageUsage, previewCleanupRule } from "../src/storage.js";
+import { getWorkspaceStorageUsage, previewCleanupRule, resolveStorageEntitlement } from "../src/storage.js";
 
-test("storage usage totals every category and applies the configured quota", async () => {
+test("storage entitlement chooses the highest Google group tier", () => {
+  const entitlement = resolveStorageEntitlement({
+    suncoast_roles: ["suncoast-research-storage-1gb", "suncoast-research-storage-10gb"],
+  });
+  assert.equal(entitlement.planKey, "storage-10gb");
+  assert.equal(entitlement.quotaBytes, 10 * 1024 * 1024 * 1024);
+  assert.equal(entitlement.entitlementRole, "suncoast-research-storage-10gb");
+});
+
+test("storage entitlement fails closed when no tier group is present", () => {
+  assert.deepEqual(resolveStorageEntitlement({ suncoast_roles: ["research_application_users"] }), {
+    planKey: "unassigned",
+    planName: "No tier assigned",
+    quotaBytes: 0,
+    entitlementRole: null,
+    entitlementStatus: "missing",
+  });
+});
+
+test("storage usage totals every category and syncs the owner group entitlement", async () => {
+  const queries: string[] = [];
   const client = {
     query: async (sql: string) => {
+      queries.push(sql);
+      if (sql.includes("SELECT workspace_role")) return { rows: [{ workspace_role: "owner" }] };
+      if (sql.includes("INSERT INTO research.workspace_storage_limits")) return { rows: [] };
       if (sql.includes("workspace_storage_usage")) return { rows: [
         { category: "collected_data", bytes: "600", record_count: "3" },
         { category: "generated_data", bytes: "250", record_count: "9" },
@@ -14,19 +37,26 @@ test("storage usage totals every category and applies the configured quota", asy
         { category: "activity_history", bytes: "25", record_count: "5" },
       ] };
       if (sql.includes("workspace_storage_limits")) return { rows: [{
-        plan_key: "starter", quota_bytes: "1250", warning_percent: 80, enforcement_mode: "warn",
+        plan_key: "storage-10gb", quota_bytes: String(10 * 1024 * 1024 * 1024),
+        entitlement_role: "suncoast-research-storage-10gb", warning_percent: 80, enforcement_mode: "warn",
       }] };
       return { rows: [{ count: "0" }] };
     },
   } as unknown as PoolClient;
 
-  const usage = await getWorkspaceStorageUsage(client, "00000000-0000-0000-0000-000000000001");
+  const usage = await getWorkspaceStorageUsage(
+    client,
+    "00000000-0000-0000-0000-000000000001",
+    "principal-1",
+    { suncoast_roles: ["suncoast-research-storage-1gb", "suncoast-research-storage-10gb"] },
+  );
   assert.equal(usage.usedBytes, 1000);
-  assert.equal(usage.availableBytes, 250);
-  assert.equal(usage.usedPercent, 80);
-  assert.equal(usage.state, "warning");
+  assert.equal(usage.planName, "10 GB");
+  assert.equal(usage.quotaBytes, 10 * 1024 * 1024 * 1024);
+  assert.equal(usage.state, "ok");
   assert.equal(usage.categories.length, 5);
   assert.equal(usage.unmeteredExternalObjects, 0);
+  assert.ok(queries.some((sql) => sql.includes("ON CONFLICT (workspace_id) DO UPDATE")));
 });
 
 test("cleanup preview keeps every filter parameterized", async () => {
