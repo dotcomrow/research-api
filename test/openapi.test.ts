@@ -65,3 +65,11 @@ test("collection task creation documents flexible APIs, authenticated web, video
   assert.match(operation?.summary ?? "", /video transcript/);
   assert.match(operation?.summary ?? "", /OpenWebUI extraction/);
 });
+
+test("storage operations expose usage and preview-safe cleanup rules", () => {
+  assert.equal(openApiSpec.paths["/v1/storage/entitlement"].get.operationId, "getStorageEntitlement");
+  assert.equal(openApiSpec.paths["/v1/storage/usage"].get.operationId, "getStorageUsage");
+  assert.equal(openApiSpec.paths["/v1/storage/cleanup-rules"].get.operationId, "listStorageCleanupRules");
+  assert.equal(openApiSpec.paths["/v1/storage/cleanup-rules"].post.operationId, "createStorageCleanupRule");
+  assert.equal(openApiSpec.paths["/v1/storage/cleanup-rules/{ruleId}/preview"].get.operationId, "previewStorageCleanupRule");
+});

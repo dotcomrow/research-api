@@ -27,6 +27,13 @@ export const openApiSpec = {
       delete: { operationId: "deleteProject", summary: "Permanently delete a project after exact-name confirmation", responses: { "200": { description: "Deleted" }, "403": { description: "Workspace administrator required" }, "409": { description: "Confirmation mismatch" } } }
     },
     "/v1/projects/{projectId}/deletion-impact": { get: { operationId: "getProjectDeletionImpact", summary: "Preview the records affected by permanent project deletion", responses: { "200": { description: "Deletion impact" }, "403": { description: "Workspace administrator required" } } } },
+    "/v1/storage/entitlement": { get: { operationId: "getStorageEntitlement", summary: "Resolve the authenticated user's Google Groups storage tier", responses: { "200": { description: "Storage entitlement" } } } },
+    "/v1/storage/usage": { get: { operationId: "getStorageUsage", summary: "Measure all logical user data stored by the selected workspace", responses: { "200": { description: "Storage usage and quota" }, "403": { description: "Storage tier membership required" } } } },
+    "/v1/storage/cleanup-rules": {
+      get: { operationId: "listStorageCleanupRules", summary: "List workspace storage cleanup rules", responses: { "200": { description: "Cleanup rules" } } },
+      post: { operationId: "createStorageCleanupRule", summary: "Create a preview-only storage cleanup rule", responses: { "201": { description: "Draft cleanup rule" }, "403": { description: "Workspace administrator required" } } }
+    },
+    "/v1/storage/cleanup-rules/{ruleId}/preview": { get: { operationId: "previewStorageCleanupRule", summary: "Estimate the artifacts and bytes a cleanup rule would reclaim without deleting data", responses: { "200": { description: "Cleanup preview" }, "404": { description: "Rule not found" } } } },
     "/v1/projects/{projectId}/policy-rules": {
       get: { operationId: "listProjectPolicyRules", summary: "List the versioned Drools policy rules for a project", responses: { "200": { description: "Policy rules" } } },
       post: { operationId: "createProjectPolicyRule", summary: "Create a project policy rule", responses: { "201": { description: "Created" }, "403": { description: "Workspace administrator required" } } }
