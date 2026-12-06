@@ -135,7 +135,7 @@ async function legacyResearchChatHeaders(session: OpenWebUiSession): Promise<Ope
       `/api/v1/chats/search?text=${encodeURIComponent("Research answer:")}&page=${page}`);
     const pageItems = Array.isArray(result) ? result as OpenWebUiChatHeader[] : [];
     if (pageItems.length === 0) break;
-    collected.push(...pageItems);
+    collected.push(...pageItems.filter((item) => /^Research answer:\s*/i.test(item.title)));
   }
   return collected.slice(0, 200);
 }
@@ -251,13 +251,20 @@ export async function listOpenWebUiResearchQuestions(input: {
   const headers = await researchChatHeaders(session, [`suncoast-project-${input.projectId}`]);
   const offset = Math.max(0, input.offset ?? 0);
   const limit = Math.max(1, input.limit ?? 50);
-  const details = await chatDetails(session, headers.slice(offset, offset + limit));
-  return details
-    .filter((chat) => chat.user_id === session.userId)
-    .map(normalizeOpenWebUiResearchChat)
-    .filter((value): value is OpenWebUiResearchQuestion => Boolean(value))
-    .filter((value) => value.question.project_id === input.projectId && value.workspaceId === input.workspaceId)
-    .sort((left, right) => right.question.created_at.localeCompare(left.question.created_at));
+  const required = offset + limit;
+  const matches: OpenWebUiResearchQuestion[] = [];
+
+  for (let headerOffset = 0; headerOffset < headers.length && matches.length < required; headerOffset += 8) {
+    const details = await chatDetails(session, headers.slice(headerOffset, headerOffset + 8));
+    for (const chat of details) {
+      if (chat.user_id !== session.userId) continue;
+      const value = normalizeOpenWebUiResearchChat(chat);
+      if (!value || value.question.project_id !== input.projectId || value.workspaceId !== input.workspaceId) continue;
+      matches.push(value);
+    }
+  }
+
+  return matches.slice(offset, required);
 }
 
 export async function getOpenWebUiResearchQuestion(input: {

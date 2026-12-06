@@ -131,3 +131,68 @@ test("lists displayed question history from the authenticated user's OpenWebUI c
     globalThis.fetch = originalFetch;
   }
 });
+
+test("filters OpenWebUI candidates before paginating saved question history", async () => {
+  const originalFetch = globalThis.fetch;
+  const validHeader = {
+    id: "saved-question",
+    title: "Research answer: What remains visible?",
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_010
+  };
+  const unrelatedHeaders = Array.from({ length: 24 }, (_, index) => ({
+    id: `unrelated-${index}`,
+    title: "Research summary from collected evidence",
+    created_at: 1_700_001_000 - index,
+    updated_at: 1_700_001_000 - index
+  }));
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/token")) return jsonResponse({ access_token: "openwebui-token", user_id: "user-1" });
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer openwebui-token");
+    if (url.endsWith("/api/v1/chats/tags")) return jsonResponse([...unrelatedHeaders, validHeader]);
+    if (url.includes("/api/v1/chats/search")) {
+      return jsonResponse(url.includes("page=1") ? [...unrelatedHeaders, validHeader] : []);
+    }
+    if (url.includes("/api/v1/chats/")) {
+      const id = url.split("/").at(-1);
+      const valid = id === validHeader.id;
+      return jsonResponse({
+        id,
+        user_id: "user-1",
+        title: valid ? validHeader.title : "Research summary from collected evidence",
+        created_at: valid ? validHeader.created_at : 1_700_001_000,
+        updated_at: valid ? validHeader.updated_at : 1_700_001_000,
+        variables: valid ? {
+          workspace_id: "workspace-1",
+          project_id: "project-1",
+          question_id: "question-1",
+          question_text: "What remains visible?"
+        } : {
+          workspace_id: "workspace-1",
+          project_id: "project-1"
+        },
+        chat: valid
+          ? { models: ["qwen3:14b"], messages: [{ role: "user", content: "What remains visible?" }, { role: "assistant", content: "The saved answer remains visible." }] }
+          : { models: ["qwen3:14b"], messages: [] }
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const result = await listOpenWebUiResearchQuestions({
+      subjectToken: "keycloak-token",
+      workspaceId: "workspace-1",
+      projectId: "project-1",
+      limit: 21,
+      offset: 0
+    });
+    assert.equal(result.length, 1);
+    assert.equal(result[0]?.question.id, "question-1");
+    assert.equal(result[0]?.question.question_text, "What remains visible?");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
