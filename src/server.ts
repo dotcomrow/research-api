@@ -15,6 +15,7 @@ import {
 import { openApiSpec } from "./openapi.js";
 import { jsonbParameter } from "./sql.js";
 import { resolveArtifactInvestigationTarget, type InvestigationTargetResolution } from "./investigation.js";
+import { getWorkspaceStorageUsage, previewCleanupRule } from "./storage.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -267,6 +268,106 @@ async function requireWorkspaceAdministrator(client: PoolClient, req: Request): 
     throw Object.assign(new Error('workspace_administrator_required'), { statusCode: 403 });
   }
 }
+
+const cleanupRuleConditionsInput = z.object({
+  olderThanDays: z.number().int().min(1).max(3650),
+  sourceTypes: z.array(z.string().min(1).max(100)).max(25).default([]),
+  storageProfiles: z.array(z.string().min(1).max(100)).max(10).default([]),
+});
+
+const cleanupRuleScheduleInput = z.object({
+  cadence: z.enum(["daily", "weekly", "monthly"]),
+  hourUtc: z.number().int().min(0).max(23).default(3),
+  dayOfWeek: z.number().int().min(0).max(6).optional(),
+  dayOfMonth: z.number().int().min(1).max(28).optional(),
+});
+
+const cleanupRuleInput = z.object({
+  name: z.string().trim().min(2).max(120),
+  projectId: z.string().uuid().nullable().optional(),
+  schedule: cleanupRuleScheduleInput,
+  conditions: cleanupRuleConditionsInput,
+});
+
+app.get("/v1/storage/usage", async (req, res) => {
+  const usage = await withWorkspace(req.workspaceId!, (client) =>
+    getWorkspaceStorageUsage(client, req.workspaceId!));
+  res.json({
+    usage,
+    accounting: {
+      basis: "logical-user-data",
+      excludes: ["indexes", "caches", "replicas", "shared-platform-data"],
+      externalObjectsComplete: usage.unmeteredExternalObjects === 0,
+    },
+  });
+});
+
+app.get("/v1/storage/cleanup-rules", async (req, res) => {
+  const rules = await withWorkspace(req.workspaceId!, (client) => rows(client,
+    `SELECT id, workspace_id, project_id, name, status, schedule, conditions, actions,
+            next_run_at, last_run_at, last_result, created_at, updated_at
+     FROM research.storage_cleanup_rules
+     WHERE workspace_id = $1
+     ORDER BY created_at DESC`,
+    [req.workspaceId],
+  ));
+  res.json({ rules });
+});
+
+app.post("/v1/storage/cleanup-rules", async (req, res) => {
+  const input = cleanupRuleInput.parse(req.body);
+  const rule = await withWorkspace(req.workspaceId!, async (client) => {
+    await requireWorkspaceAdministrator(client, req);
+    if (input.projectId) {
+      const project = await client.query(
+        `SELECT 1 FROM research.projects WHERE id = $1 AND workspace_id = $2`,
+        [input.projectId, req.workspaceId],
+      );
+      if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
+    }
+    const [created] = await rows<Record<string, unknown>>(client,
+      `INSERT INTO research.storage_cleanup_rules
+        (workspace_id, project_id, name, status, schedule, conditions, actions, created_by, updated_by)
+       VALUES ($1,$2,$3,'draft',$4,$5,$6,$7,$7)
+       RETURNING id, workspace_id, project_id, name, status, schedule, conditions, actions,
+         next_run_at, last_run_at, last_result, created_at, updated_at`,
+      [req.workspaceId, input.projectId ?? null, input.name, jsonbParameter(input.schedule),
+       jsonbParameter(input.conditions), jsonbParameter({ deleteArtifacts: true, cascadeDerivedData: true }),
+       requestPrincipal(req)],
+    );
+    await recordAction(client, req, {
+      actionKey: "storage.cleanup-rule.create",
+      resourceType: "storage-cleanup-rule",
+      resourceId: String(created?.id ?? ""),
+      projectId: input.projectId ?? undefined,
+      metadata: { status: "draft", execution_enabled: false },
+    });
+    return created;
+  });
+  res.status(201).json({ rule, executionEnabled: false });
+});
+
+app.get("/v1/storage/cleanup-rules/:ruleId/preview", async (req, res) => {
+  const preview = await withWorkspace(req.workspaceId!, async (client) => {
+    const result = await client.query<{
+      project_id: string | null;
+      conditions: unknown;
+    }>(
+      `SELECT project_id, conditions
+       FROM research.storage_cleanup_rules
+       WHERE id = $1 AND workspace_id = $2`,
+      [req.params.ruleId, req.workspaceId],
+    );
+    const rule = result.rows[0];
+    if (!rule) throw Object.assign(new Error("storage_cleanup_rule_not_found"), { statusCode: 404 });
+    return previewCleanupRule(client, {
+      workspaceId: req.workspaceId!,
+      projectId: rule.project_id,
+      conditions: cleanupRuleConditionsInput.parse(rule.conditions),
+    });
+  });
+  res.json({ preview, executionEnabled: false });
+});
 
 async function projectDeletionImpact(client: PoolClient, projectId: string, lock = false): Promise<ProjectDeletionImpact> {
   const result = await client.query<ProjectDeletionImpact>(
