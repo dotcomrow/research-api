@@ -67,3 +67,23 @@ metadata:
 spec:
   selector: { app.kubernetes.io/name: research-api }
   ports: [{ name: http, port: 8081, targetPort: billing-preview }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-preview-storage-cleanup
+  namespace: research
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: research-api }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [research-collection-service, research-processing-service]
+      ports:
+        - { protocol: TCP, port: 8081 }
+        - { protocol: TCP, port: 4143 }

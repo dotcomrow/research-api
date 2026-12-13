@@ -15,7 +15,7 @@ import {
 import { openApiSpec } from "./openapi.js";
 import {
   previewBillingWorkspaceBinding, previewBillingWorkspacePrefix,
-  PreviewWorkspaceConflict, reconcilePreviewBillingWorkspace
+  PreviewWorkspaceConflict, purgePreviewWorkspaceStorage, reconcilePreviewBillingWorkspace
 } from "./preview-billing-workspace.js";
 import { jsonbParameter } from "./sql.js";
 import { resolveArtifactInvestigationTarget, type InvestigationTargetResolution } from "./investigation.js";
@@ -161,6 +161,10 @@ const workspaceInput = z.object({
 });
 
 app.post("/v1/workspaces", async (req, res) => {
+  if (req.identity!.preview) {
+    res.status(403).json({ error: "preview_workspace_managed_by_billing" });
+    return;
+  }
   const input = workspaceInput.parse(req.body);
   if (input.workspaceKey.startsWith(previewBillingWorkspacePrefix)) {
     res.status(400).json({ error: "reserved_workspace_key" });
@@ -1821,7 +1825,13 @@ previewFulfillment.post("/v1/orders/:orderId/workspace", async (req, res) => {
   }
   try {
     const workspaceId = orderId.data.toLowerCase();
-    const result = await withWorkspace(workspaceId, client => reconcilePreviewBillingWorkspace(client, workspaceId, command.data));
+    let result = await withWorkspace(workspaceId, client => reconcilePreviewBillingWorkspace(client, workspaceId, command.data));
+    if (result === "purge") {
+      const origins = [config.BILLING_PREVIEW_COLLECTION_CLEANUP_URL, config.BILLING_PREVIEW_CHAT_CLEANUP_URL];
+      if (!origins[0] || !origins[1]) throw new Error("preview workspace cleanup endpoints unavailable");
+      await purgePreviewWorkspaceStorage([origins[0], origins[1]], workspaceId, command.data.principal);
+      result = await withWorkspace(workspaceId, client => reconcilePreviewBillingWorkspace(client, workspaceId, command.data, true));
+    }
     res.json({ result });
   } catch (error) {
     if (error instanceof PreviewWorkspaceConflict) {

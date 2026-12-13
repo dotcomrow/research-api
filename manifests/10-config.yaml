@@ -6,6 +6,8 @@ metadata:
 data:
   PORT: "8080"
   BILLING_PREVIEW_PORT: "8081"
+  BILLING_PREVIEW_COLLECTION_CLEANUP_URL: "http://research-collection-cleanup.research.svc.cluster.local:8081"
+  BILLING_PREVIEW_CHAT_CLEANUP_URL: "http://research-processing-cleanup.research.svc.cluster.local:8081"
   DB_SSLMODE: "disable"
   KAFKA_BROKERS: "kafka.kafka.svc.internal.lan:9092"
   KAFKA_SECURITY_PROTOCOL: "SASL_PLAINTEXT"
