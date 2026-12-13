@@ -1,0 +1,69 @@
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: research-billing-preview
+  namespace: research
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: research-api }
+  port: billing-preview
+  proxyProtocol: HTTP/1
+  accessPolicy: deny
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata:
+  name: billing-preview-workload
+  namespace: research
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  identities:
+    - platform-billing-preview.billing-preview.serviceaccount.identity.linkerd.cluster.local
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata:
+  name: research-billing-preview
+  namespace: research
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: research-billing-preview
+  requiredAuthenticationRefs:
+    - group: policy.linkerd.io
+      kind: MeshTLSAuthentication
+      name: billing-preview-workload
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-billing-preview
+  namespace: research
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: research-api }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: billing-preview }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: platform-billing-preview }
+      ports:
+        - { protocol: TCP, port: 8081 }
+        - { protocol: TCP, port: 4143 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: research-billing-preview
+  namespace: research
+spec:
+  selector: { app.kubernetes.io/name: research-api }
+  ports: [{ name: http, port: 8081, targetPort: billing-preview }]
