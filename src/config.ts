@@ -17,6 +17,8 @@ const schema = z.object({
   OIDC_ISSUERS: z.string().min(1),
   OIDC_AUDIENCES: z.string().default(""),
   REQUIRED_MEMBERSHIP_ROLE: z.string().default(""),
+  PREVIEW_MEMBERSHIP_ROLE: z.string().trim().toLowerCase().default(""),
+  PREVIEW_OIDC_ISSUER: z.string().default(""),
   OPENAPI_SERVER_URL: z.string().default("/research"),
   OPENWEBUI_IDENTITY_ENABLED: z.string().default("false").transform((value) => value.toLowerCase() === "true"),
   OPENWEBUI_BASE_URL: z.string().url().default("http://open-webui.ollama.svc.cluster.local:80"),

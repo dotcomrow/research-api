@@ -13,6 +13,8 @@ data:
   OIDC_ISSUERS: "https://auth.suncoast.systems/realms/internal,https://auth.suncoast.systems/realms/external"
   OIDC_AUDIENCES: ""
   REQUIRED_MEMBERSHIP_ROLE: "research_application_users"
+  PREVIEW_MEMBERSHIP_ROLE: "suncoast-research-preview-testers"
+  PREVIEW_OIDC_ISSUER: "https://auth.suncoast.systems/realms/external"
   OPENAPI_SERVER_URL: "/research"
   OPENWEBUI_IDENTITY_ENABLED: "true"
   OPENWEBUI_BASE_URL: "http://open-webui.ollama.svc.cluster.local:80"

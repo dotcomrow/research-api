@@ -22,6 +22,11 @@ Required request headers after authentication:
 
 - `Authorization: Bearer <keycloak-jwt>`
 - `X-Workspace-ID: <uuid>` for workspace-scoped routes
+- `X-Research-Channel: preview` for Signal preview. The default channel is
+  production. Each channel checks its own Google group against the verified
+  identity. Preview requires the 1 GB storage group and an active workspace
+  created for that account by sandbox billing. Production storage tiers are
+  resolved independently.
 
 `GET /v1/workspaces` discovers memberships using the required
 `suncoast_identity_id` claim (`github:<numeric-id>`, `google:<sub>`, or

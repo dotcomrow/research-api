@@ -13,7 +13,10 @@ import {
   provisionOpenWebUiUser
 } from "./openwebui.js";
 import { openApiSpec } from "./openapi.js";
-import { PreviewWorkspaceConflict, reconcilePreviewBillingWorkspace } from "./preview-billing-workspace.js";
+import {
+  previewBillingWorkspaceBinding, previewBillingWorkspacePrefix,
+  PreviewWorkspaceConflict, reconcilePreviewBillingWorkspace
+} from "./preview-billing-workspace.js";
 import { jsonbParameter } from "./sql.js";
 import { resolveArtifactInvestigationTarget, type InvestigationTargetResolution } from "./investigation.js";
 import { getWorkspaceStorageUsage, previewCleanupRule, resolveStorageEntitlement, STORAGE_ENTITLEMENTS } from "./storage.js";
@@ -34,15 +37,17 @@ app.get("/readyz", async (_req, res) => {
 });
 app.get("/openapi.json", (_req, res) => res.json(openApiSpec));
 app.use("/v1", authenticate);
-app.get("/v1/storage/entitlement", (req, res) => {
-  const entitlement = resolveStorageEntitlement(req.identity!.claims);
+app.get("/v1/storage/entitlement", async (req, res) => {
+  const { claims, preview } = req.identity!;
+  const hasWorkspace = !preview || (await accountWorkspaces(req)).length > 0;
+  const entitlement = resolveStorageEntitlement(hasWorkspace ? claims : {}, preview);
   res.json({
     entitlement,
     requiredStorageRoles: STORAGE_ENTITLEMENTS.map((tier) => tier.role),
   });
 });
 app.use("/v1", (req, res, next) => {
-  const entitlement = resolveStorageEntitlement(req.identity!.claims);
+  const entitlement = resolveStorageEntitlement(req.identity!.claims, req.identity!.preview);
   if (entitlement.entitlementStatus === "missing") {
     res.status(403).json({
       error: "storage_tier_membership_required",
@@ -69,6 +74,14 @@ function claimString(req: Request, key: string): string | null {
   const value = req.identity?.claims[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
+
+app.post("/v1/workspaces", (req, res, next) => {
+  if (req.identity!.preview) {
+    res.status(403).json({ error: "preview_workspace_provisioned_by_billing" });
+    return;
+  }
+  next();
+});
 
 app.use("/v1", async (req: Request, _res: Response, next: NextFunction) => {
   const requestStartedAt = Date.now();
@@ -149,6 +162,10 @@ const workspaceInput = z.object({
 
 app.post("/v1/workspaces", async (req, res) => {
   const input = workspaceInput.parse(req.body);
+  if (input.workspaceKey.startsWith(previewBillingWorkspacePrefix)) {
+    res.status(400).json({ error: "reserved_workspace_key" });
+    return;
+  }
   const workspaceId = randomUUID();
   const record = await withWorkspace(workspaceId, async (client) => {
     const [workspace] = await rows<Record<string, unknown>>(client,
@@ -172,24 +189,44 @@ app.post("/v1/workspaces", async (req, res) => {
   res.status(201).json({ workspace: record });
 });
 
-app.get("/v1/workspaces", async (req, res) => {
-  const result = await pool.query(
+async function workspaceAccessible(workspaceId: string, principal: string, preview: boolean): Promise<boolean> {
+  return withWorkspace(workspaceId, async (client) => {
+    const result = await client.query(
+      `SELECT 1 FROM research.workspace_principals p
+       JOIN research.workspaces w ON w.id = p.workspace_id
+       WHERE p.workspace_id = $1 AND p.subject_type = 'user' AND p.subject_id = $2
+         AND p.status = 'active' AND w.status = 'active'
+         AND CASE WHEN $3::boolean THEN
+           p.workspace_role = 'owner' AND w.workspace_key = $4 AND w.metadata->>'billing_preview_binding' = $5
+         ELSE w.workspace_key <> $4 AND NOT (w.metadata ? 'billing_preview_binding') END`,
+      [workspaceId, principal, preview, previewBillingWorkspacePrefix + workspaceId,
+        previewBillingWorkspaceBinding(workspaceId, principal)]);
+    return result.rowCount === 1;
+  });
+}
+
+async function accountWorkspaces(req: Request) {
+  const principal = requestPrincipal(req);
+  const preview = req.identity!.preview;
+  const result = await pool.query<{ id: string; workspace_key: string; workspace_role: string }>(
     `SELECT id, workspace_key, name, status, workspace_role, created_at, updated_at
-     FROM research.list_principal_workspaces($1)`,
-    [requestPrincipal(req)]
+     FROM research.list_principal_workspaces($1)
+     WHERE (workspace_key = $2 || id::text) = $3`,
+    [principal, previewBillingWorkspacePrefix, preview]
   );
-  res.json({ workspaces: result.rows });
+  if (!preview) return result.rows;
+  const candidates = result.rows.filter(row => row.workspace_role === "owner");
+  const accessible = await Promise.all(candidates.map(row => workspaceAccessible(row.id, principal, true)));
+  return candidates.filter((_row, index) => accessible[index]);
+}
+
+app.get("/v1/workspaces", async (req, res) => {
+  res.json({ workspaces: await accountWorkspaces(req) });
 });
 
 app.use("/v1", requireWorkspace);
 app.use("/v1", async (req: Request, res: Response, next: NextFunction) => {
-  const allowed = await withWorkspace(req.workspaceId!, async (client) => {
-    const result = await client.query(
-      `SELECT 1 FROM research.workspace_principals
-       WHERE workspace_id = $1 AND subject_type = 'user' AND subject_id = $2 AND status = 'active'`,
-      [req.workspaceId, requestPrincipal(req)]);
-    return result.rowCount === 1;
-  });
+  const allowed = await workspaceAccessible(req.workspaceId!, requestPrincipal(req), req.identity!.preview);
   if (!allowed) {
     res.status(403).json({ error: "workspace_membership_required" });
     return;
@@ -311,7 +348,8 @@ const cleanupRuleInput = z.object({
 
 app.get("/v1/storage/usage", async (req, res) => {
   const usage = await withWorkspace(req.workspaceId!, (client) =>
-    getWorkspaceStorageUsage(client, req.workspaceId!, requestPrincipal(req), req.identity!.claims));
+    getWorkspaceStorageUsage(client, req.workspaceId!, requestPrincipal(req), req.identity!.claims,
+      req.identity!.preview));
   res.json({
     usage,
     accounting: {

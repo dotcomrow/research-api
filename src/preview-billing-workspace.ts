@@ -11,13 +11,19 @@ type Owner = { subject_type: string; subject_id: string; workspace_role: string;
 
 export class PreviewWorkspaceConflict extends Error {}
 
+export const previewBillingWorkspacePrefix = "billing-preview-";
+
+export function previewBillingWorkspaceBinding(orderId: string, principal: string): string {
+  return createHash("sha256").update(JSON.stringify(["preview", orderId, principal])).digest("hex");
+}
+
 export async function reconcilePreviewBillingWorkspace(
   client: Pick<PoolClient, "query">,
   orderId: string,
   command: PreviewWorkspaceCommand,
 ): Promise<"ready" | "cleaned" | "closed"> {
-  const key = `billing-preview-${orderId}`;
-  const binding = createHash("sha256").update(JSON.stringify(["preview", orderId, command.principal])).digest("hex");
+  const key = previewBillingWorkspacePrefix + orderId;
+  const binding = previewBillingWorkspaceBinding(orderId, command.principal);
   const metadata = JSON.stringify({ billing_preview_binding: binding });
   const previewName = `Signal preview test · ${orderId.slice(0, 8)}`;
 

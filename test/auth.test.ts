@@ -7,7 +7,7 @@ process.env.DB_PASSWORD = "test";
 process.env.KAFKA_BROKERS = "localhost:9092";
 process.env.OIDC_ISSUERS = "https://auth.example.test/realms/test";
 
-const { extractBearer, hasRequiredMembershipRole, membershipRoles, principalSubject, stableIdentityId } = await import("../src/auth.js");
+const { extractBearer, hasPreviewMembership, hasRequiredMembershipRole, membershipRoles, principalSubject, resolveResearchChannel, stableIdentityId } = await import("../src/auth.js");
 
 test("extractBearer accepts one bearer token", () => {
   assert.equal(extractBearer("Bearer abc.def.ghi"), "abc.def.ghi");
@@ -48,4 +48,19 @@ test("hasRequiredMembershipRole fails closed when the required group is absent",
   assert.equal(hasRequiredMembershipRole({ suncoast_roles: ["other_group"] }, "research_application_users"), false);
   assert.equal(hasRequiredMembershipRole({}, "research_application_users"), false);
   assert.equal(hasRequiredMembershipRole({}, ""), true);
+});
+
+test("a preview request requires its own Google membership and external issuer", () => {
+  const issuer = "https://auth.example.test/realms/external";
+  const group = "suncoast-research-preview-testers";
+  const claims = { iss: issuer, suncoast_identity_id: "google:fixture", suncoast_roles: [group] };
+  assert.equal(resolveResearchChannel(undefined), "prod");
+  assert.equal(resolveResearchChannel("preview"), "preview");
+  assert.equal(resolveResearchChannel("preview, prod"), null);
+  assert.equal(hasPreviewMembership(claims, issuer, group), true);
+  assert.equal(hasRequiredMembershipRole(claims, "research_application_users"), false);
+  assert.equal(hasPreviewMembership({ ...claims, suncoast_roles: ["research_application_users"] }, issuer, group), false);
+  assert.equal(hasPreviewMembership(claims, issuer + "-internal", group), false);
+  assert.equal(hasPreviewMembership({ ...claims, suncoast_identity_id: "github:fixture" }, issuer, group), false);
+  assert.equal(hasPreviewMembership(claims, issuer, ""), false);
 });

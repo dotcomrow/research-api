@@ -8,7 +8,7 @@ export { membershipRoles } from "./membership.js";
 declare global {
   namespace Express {
     interface Request {
-      identity?: { subject: string; keycloakSubject: string; issuer: string; claims: JWTPayload };
+      identity?: { subject: string; keycloakSubject: string; issuer: string; claims: JWTPayload; preview: boolean };
       openWebUiIdentity?: { userId: string };
       workspaceId?: string;
     }
@@ -41,6 +41,17 @@ export function hasRequiredMembershipRole(claims: JWTPayload, requiredRole: stri
   return !normalized || membershipRoles(claims).has(normalized);
 }
 
+export function resolveResearchChannel(value: string | undefined): "prod" | "preview" | null {
+  if (value === undefined || value === "prod") return "prod";
+  return value === "preview" ? "preview" : null;
+}
+
+export function hasPreviewMembership(claims: JWTPayload, issuer: string, role: string): boolean {
+  return Boolean(issuer && role && claims.iss === issuer &&
+    /^google:[A-Za-z0-9_-]{1,128}$/.test(stableIdentityId(claims) ?? "") &&
+    hasRequiredMembershipRole(claims, role));
+}
+
 export async function authenticate(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const token = extractBearer(req.header("authorization"));
@@ -68,14 +79,22 @@ export async function authenticate(req: Request, res: Response, next: NextFuncti
       res.status(401).json({ error: "stable_identity_missing" });
       return;
     }
-    if (!hasRequiredMembershipRole(verified.payload, config.requiredMembershipRole)) {
-      res.status(403).json({
-        error: "required_membership_role_missing",
-        required_role: config.REQUIRED_MEMBERSHIP_ROLE
-      });
+    const channel = resolveResearchChannel(req.header("x-research-channel"));
+    if (channel === null) {
+      res.status(400).json({ error: "invalid_research_channel" });
+      return;
+    }
+    const preview = channel === "preview";
+    const role = preview ? config.PREVIEW_MEMBERSHIP_ROLE : config.requiredMembershipRole;
+    const authorized = preview
+      ? hasPreviewMembership(verified.payload, config.PREVIEW_OIDC_ISSUER, role)
+      : hasRequiredMembershipRole(verified.payload, role);
+    if (!authorized) {
+      res.status(403).json({ error: "required_membership_role_missing", required_role: role });
       return;
     }
     req.identity = {
+      preview,
       subject: stableSubject,
       keycloakSubject: verified.payload.sub,
       issuer,

@@ -19,9 +19,10 @@ export type StorageEntitlement = {
   entitlementStatus: "assigned" | "missing";
 };
 
-export function resolveStorageEntitlement(claims: JWTPayload): StorageEntitlement {
+export function resolveStorageEntitlement(claims: JWTPayload, preview = false): StorageEntitlement {
   const roles = membershipRoles(claims);
-  const tier = STORAGE_ENTITLEMENTS.find((candidate) => roles.has(candidate.role));
+  const tier = STORAGE_ENTITLEMENTS.find((candidate) =>
+    roles.has(candidate.role) && (!preview || candidate.planKey === "storage-1gb"));
   return tier
     ? { ...tier, entitlementRole: tier.role, entitlementStatus: "assigned" }
     : { planKey: "unassigned", planName: "No tier assigned", quotaBytes: 0, entitlementRole: null, entitlementStatus: "missing" };
@@ -61,6 +62,7 @@ export async function getWorkspaceStorageUsage(
   workspaceId: string,
   principalId: string,
   claims: JWTPayload,
+  preview = false,
 ): Promise<WorkspaceStorageUsage> {
   const membership = await client.query<{ workspace_role: string }>(
     `SELECT workspace_role FROM research.workspace_principals
@@ -68,7 +70,7 @@ export async function getWorkspaceStorageUsage(
     [workspaceId, principalId],
   );
   if (membership.rows[0]?.workspace_role === "owner") {
-    const entitlement = resolveStorageEntitlement(claims);
+    const entitlement = resolveStorageEntitlement(claims, preview);
     await client.query(
       `INSERT INTO research.workspace_storage_limits
         (workspace_id, plan_key, quota_bytes, entitlement_role, entitlement_synced_at, configured_by)
