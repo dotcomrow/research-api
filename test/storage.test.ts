@@ -83,3 +83,11 @@ test("cleanup preview keeps every filter parameterized", async () => {
     "00000000-0000-0000-0000-000000000002", ["public-web"], ["inline"],
   ]);
 });
+
+test("preview has a 1 GB entitlement only when that exact storage group is present", () => {
+  const high = "suncoast-research-storage-10gb";
+  const trial = "suncoast-research-storage-1gb";
+  assert.equal(resolveStorageEntitlement({ suncoast_roles: [high] }, true).entitlementStatus, "missing");
+  assert.equal(resolveStorageEntitlement({ suncoast_roles: [high, trial] }, true).planKey, "storage-1gb");
+  assert.equal(resolveStorageEntitlement({ suncoast_roles: [high, trial] }).planKey, "storage-10gb");
+});
