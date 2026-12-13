@@ -63,3 +63,18 @@ npm test
 npm run build
 kubectl apply --dry-run=client -f manifests/
 ```
+
+### Signal billing preview workspace
+
+The main Research API continues to use port 8080. Port 8081, when enabled, serves
+only the internal billing preview workspace callback. The separate service is
+not registered through the public gateway. The checked-in Linkerd policy accepts
+only the dedicated billing preview service account on that port.
+
+The worker provisions a disposable workspace bound to a sandbox subscription
+and its verified Google principal. Effective cancellation removes only the
+database records in that dedicated, exclusively owned workspace. The handler
+keeps an archived order marker without membership to reject delayed activations.
+A shared workspace, changed owner or missing binding is rejected. Existing
+workspaces, files held outside the Research database and global identity records
+are outside this workspace cleanup.

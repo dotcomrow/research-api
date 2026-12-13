@@ -13,6 +13,7 @@ import {
   provisionOpenWebUiUser
 } from "./openwebui.js";
 import { openApiSpec } from "./openapi.js";
+import { PreviewWorkspaceConflict, reconcilePreviewBillingWorkspace } from "./preview-billing-workspace.js";
 import { jsonbParameter } from "./sql.js";
 import { resolveArtifactInvestigationTarget, type InvestigationTargetResolution } from "./investigation.js";
 import { getWorkspaceStorageUsage, previewCleanupRule, resolveStorageEntitlement, STORAGE_ENTITLEMENTS } from "./storage.js";
@@ -1766,9 +1767,41 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 const server = app.listen(config.PORT, () => console.log(`[research-api] listening on ${config.PORT}`));
 
+const previewFulfillment = express();
+previewFulfillment.disable("x-powered-by");
+previewFulfillment.use(express.json({ limit: "2kb" }));
+const previewWorkspaceRequest = z.strictObject({
+  action: z.enum(["provision", "cleanup"]),
+  principal: z.string().regex(/^google:[A-Za-z0-9_-]{1,128}$/),
+});
+previewFulfillment.post("/v1/orders/:orderId/workspace", async (req, res) => {
+  const orderId = z.uuid().safeParse(req.params.orderId);
+  const command = previewWorkspaceRequest.safeParse(req.body);
+  if (!orderId.success || !command.success) {
+    res.status(400).json({ error: "invalid_workspace_command" });
+    return;
+  }
+  try {
+    const workspaceId = orderId.data.toLowerCase();
+    const result = await withWorkspace(workspaceId, client => reconcilePreviewBillingWorkspace(client, workspaceId, command.data));
+    res.json({ result });
+  } catch (error) {
+    if (error instanceof PreviewWorkspaceConflict) {
+      res.status(409).json({ error: error.message });
+      return;
+    }
+    console.error("[research-api] preview billing workspace operation failed");
+    res.status(503).json({ error: "workspace_operation_failed" });
+  }
+});
+const previewServer = config.BILLING_PREVIEW_PORT
+  ? previewFulfillment.listen(config.BILLING_PREVIEW_PORT)
+  : undefined;
+
 async function shutdown(signal: string): Promise<void> {
   console.log(`[research-api] ${signal} received`);
   server.close();
+  previewServer?.close();
   await Promise.allSettled([disconnectKafka(), pool.end()]);
   process.exit(0);
 }

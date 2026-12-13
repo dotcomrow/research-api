@@ -2,6 +2,7 @@ import { z } from "zod";
 
 const schema = z.object({
   PORT: z.coerce.number().int().positive().default(8080),
+  BILLING_PREVIEW_PORT: z.coerce.number().int().min(0).max(65535).default(0),
   DB_HOST: z.string().min(1),
   DB_PORT: z.coerce.number().int().positive().default(5433),
   DB_NAME: z.string().min(1).default("research"),

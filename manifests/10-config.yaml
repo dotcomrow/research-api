@@ -5,6 +5,7 @@ metadata:
   namespace: research
 data:
   PORT: "8080"
+  BILLING_PREVIEW_PORT: "8081"
   DB_SSLMODE: "disable"
   KAFKA_BROKERS: "kafka.kafka.svc.internal.lan:9092"
   KAFKA_SECURITY_PROTOCOL: "SASL_PLAINTEXT"
