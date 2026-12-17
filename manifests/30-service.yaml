@@ -40,4 +40,6 @@ metadata:
     gravitee.io/definition-entrypoints: '[]'
 spec:
   selector: { app.kubernetes.io/name: research-api }
-  ports: [{ name: http, port: 8080, targetPort: http }]
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+    - { name: workflows, port: 8082, targetPort: workflows }

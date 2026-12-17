@@ -2,6 +2,7 @@ import { z } from "zod";
 
 const schema = z.object({
   PORT: z.coerce.number().int().positive().default(8080),
+  WORKFLOW_PUBLIC_PORT: z.coerce.number().int().min(0).max(65535).default(0),
   BILLING_PREVIEW_PORT: z.coerce.number().int().min(0).max(65535).default(0),
   BILLING_PREVIEW_COLLECTION_CLEANUP_URL: z.url().optional(),
   BILLING_PREVIEW_CHAT_CLEANUP_URL: z.url().optional(),

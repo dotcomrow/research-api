@@ -1,0 +1,51 @@
+apiVersion: apisix.apache.org/v2
+kind: ApisixRoute
+metadata:
+  name: signal-workflow-api
+  namespace: research
+spec:
+  ingressClassName: apisix
+  http:
+    - name: signal-workflow-runs
+      match:
+        hosts: ["api.suncoast.systems"]
+        paths: ["/research/v1/workflows/*"]
+        methods: ["GET", "POST"]
+      backends:
+        - serviceName: research-api
+          servicePort: 8082
+          resolveGranularity: service
+      plugins:
+        - name: proxy-rewrite
+          enable: true
+          config:
+            regex_uri: ["^/research(/v1/workflows/.*)$", "$1"]
+        - name: limit-req
+          enable: true
+          config:
+            key_type: var
+            key: remote_addr
+            rate: 10
+            burst: 30
+            rejected_code: 429
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-api-signal-workflow-ingress
+  namespace: research
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: research-api
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apisix
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: apisix
+              app.kubernetes.io/instance: apisix
+      ports: [{ protocol: TCP, port: 8082 }]

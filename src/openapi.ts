@@ -6,12 +6,49 @@ export const openApiSpec = {
   servers: [{ url: config.OPENAPI_SERVER_URL }],
   security: [{ bearerAuth: [] }],
   components: {
-    securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" } },
+    securitySchemes: {
+      bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" },
+      workflowKey: { type: "http", scheme: "bearer", description: "Workflow key generated in Signal." },
+    },
     parameters: {
       workspace: { name: "X-Workspace-ID", in: "header", required: true, schema: { type: "string", format: "uuid" } }
     }
   },
   paths: {
+    "/v1/workflows/{channel}/{workflowId}/runs": {
+      post: {
+        servers: [{ url: "https://api.suncoast.systems/research" }],
+        operationId: "startApiWorkflow", summary: "Queue one run of an API-triggered Signal workflow",
+        security: [{ workflowKey: [] }],
+        parameters: [
+          { name: "channel", in: "path", required: true, schema: { type: "string", enum: ["preview", "production"] } },
+          { name: "workflowId", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+          { name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 128 } },
+        ],
+        requestBody: { required: true, content: { "application/json": {
+          schema: { type: "object", required: ["input"], additionalProperties: false, properties: { input: { type: "object" } } },
+        } } },
+        responses: {
+          "202": { description: "Run accepted or previously accepted for this key" },
+          "400": { description: "Invalid key or input" }, "404": { description: "Workflow unavailable" },
+          "409": { description: "Workflow paused or key used with different input" },
+          "413": { description: "Workflow input exceeds the size limit" }, "429": { description: "Workflow run limit reached" },
+        },
+      },
+    },
+    "/v1/workflows/{channel}/{workflowId}/runs/{runId}": {
+      get: {
+        parameters: [
+          { name: "channel", in: "path", required: true, schema: { type: "string", enum: ["preview", "production"] } },
+          { name: "workflowId", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+          { name: "runId", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+        ],
+        servers: [{ url: "https://api.suncoast.systems/research" }],
+        operationId: "getApiWorkflowRun", summary: "Read a run's state and mapped output",
+        security: [{ workflowKey: [] }],
+        responses: { "200": { description: "Run state and mapped output" }, "404": { description: "Run unavailable" } },
+      },
+    },
     "/healthz": { get: { operationId: "healthCheck", security: [], responses: { "200": { description: "Process is alive" } } } },
     "/readyz": { get: { operationId: "readinessCheck", security: [], responses: { "200": { description: "Database is ready" } } } },
     "/v1/workspaces": {

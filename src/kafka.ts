@@ -3,9 +3,9 @@ import { Kafka, type Producer } from "kafkajs";
 import { config } from "./config.js";
 
 let producer: Producer | undefined;
+let connecting: Promise<Producer> | undefined;
 
-async function getProducer(): Promise<Producer> {
-  if (producer) return producer;
+async function connectProducer(): Promise<Producer> {
   const kafka = new Kafka({
     clientId: "research-api",
     brokers: config.kafkaBrokers,
@@ -17,9 +17,25 @@ async function getProducer(): Promise<Producer> {
           ? { mechanism: "scram-sha-512", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
           : { mechanism: "scram-sha-256", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
   });
-  producer = kafka.producer({ allowAutoTopicCreation: false });
-  await producer.connect();
-  return producer;
+  const next = kafka.producer({ allowAutoTopicCreation: false });
+  await next.connect();
+  producer = next;
+  return next;
+}
+
+async function getProducer(): Promise<Producer> {
+  if (producer) return producer;
+  connecting ??= connectProducer().finally(() => { connecting = undefined; });
+  return connecting;
+}
+
+export async function publishWorkflowDispatch(channel: "preview" | "production", workspaceId: string, runId: string) {
+  const kafkaProducer = await getProducer();
+  await kafkaProducer.send({
+    topic: `signal.${channel}.api-workflow-runs.v1`,
+    timeout: 4000,
+    messages: [{ key: runId, value: JSON.stringify({ version: 1, channel, workspaceId, runId }) }],
+  });
 }
 
 export async function publishCommand(input: {

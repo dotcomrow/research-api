@@ -12,6 +12,7 @@ import {
   listOpenWebUiResearchQuestions,
   provisionOpenWebUiUser
 } from "./openwebui.js";
+import { startWorkflowRelay, workflowApi } from "./workflow-api.js";
 import { openApiSpec } from "./openapi.js";
 import {
   previewBillingWorkspaceBinding, previewBillingWorkspacePrefix,
@@ -1807,6 +1808,17 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(statusCode).json({ error: error instanceof Error ? error.message : "internal_error" });
 });
 
+const workflowIngress = express();
+workflowIngress.disable("x-powered-by");
+workflowIngress.use(helmet({ contentSecurityPolicy: false }));
+workflowIngress.use(express.json({ limit: "10kb" }));
+workflowIngress.use("/v1", workflowApi);
+workflowIngress.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const sizeExceeded = typeof error === "object" && error !== null && "type" in error && error.type === "entity.too.large";
+  res.status(sizeExceeded ? 413 : 400).json({ error: sizeExceeded ? "workflow_input_too_large" : "invalid_workflow_request" });
+});
+const workflowServer = config.WORKFLOW_PUBLIC_PORT ? workflowIngress.listen(config.WORKFLOW_PUBLIC_PORT) : undefined;
+const stopWorkflowRelay = workflowServer ? startWorkflowRelay() : undefined;
 const server = app.listen(config.PORT, () => console.log(`[research-api] listening on ${config.PORT}`));
 
 const previewFulfillment = express();
@@ -1850,6 +1862,8 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`[research-api] ${signal} received`);
   server.close();
   previewServer?.close();
+  workflowServer?.close();
+  await stopWorkflowRelay?.();
   await Promise.allSettled([disconnectKafka(), pool.end()]);
   process.exit(0);
 }

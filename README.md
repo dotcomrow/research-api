@@ -83,3 +83,32 @@ keeps an archived order marker without membership to reject delayed activations.
 A shared workspace, changed owner or missing binding is rejected. Existing
 workspaces, files held outside the Research database and global identity records
 are outside this workspace cleanup.
+
+## Signal API-triggered workflows
+
+In Signal, open **Result actions**, select **API request**, and configure the API
+input field, public HTTPS endpoint, JSON request field, and response field path.
+Choose **Generate key** and **Accept API runs**, then save. Copy the displayed
+key into the calling system's secret store. Replacing or revoking the key
+invalidates it immediately.
+
+The editor shows the workflow-specific URL under
+`https://api.suncoast.systems/research/v1/workflows/{channel}/{workflowId}/runs`.
+Use `preview` or `production` as shown by the editor. A workflow key is
+bound to its workspace, workflow and channel.
+
+- POST with `Authorization: Bearer <key>` and an `Idempotency-Key` header.
+  The JSON body is `{"input":{"query":"sample"}}` when the configured field is
+  `query`. Signal returns HTTP 202 with a `runId` and status.
+- GET the same endpoint followed by `/{runId}` with the same authorization
+  header. A successful run includes the mapped JSON in `output`. The editor
+  also shows recent runs and their mapped output.
+- Keep the idempotency key the same for retries of one invocation. Use a new
+  key for a new operation. Signal rejects a reused key with different input.
+  Run history is retained for 30 days.
+
+The initial web-service block sends an unauthenticated JSON POST to a public
+HTTPS hostname reachable over IPv4. It sends the configured field and the run
+ID as the outbound idempotency key. The mapping block extracts a value using
+a dot-separated path, such as `data.items.0.summary`. A run with an ambiguous
+outbound outcome needs review before a caller starts another run.
