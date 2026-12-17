@@ -1,25 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { Kafka, type Producer } from "kafkajs";
+import { Kafka, type Consumer, type Producer } from "kafkajs";
 import { config } from "./config.js";
 
-let producer: Producer | undefined;
+const kafka = new Kafka({
+  clientId: "research-api",
+  brokers: config.kafkaBrokers,
+  ssl: config.KAFKA_SECURITY_PROTOCOL === "SASL_SSL",
+  sasl: config.KAFKA_SECURITY_PROTOCOL === "PLAINTEXT" ? undefined
+    : config.KAFKA_SASL_MECHANISM === "plain"
+      ? { mechanism: "plain", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
+      : config.KAFKA_SASL_MECHANISM === "scram-sha-512"
+        ? { mechanism: "scram-sha-512", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
+        : { mechanism: "scram-sha-256", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
+});
 
-async function getProducer(): Promise<Producer> {
-  if (producer) return producer;
-  const kafka = new Kafka({
-    clientId: "research-api",
-    brokers: config.kafkaBrokers,
-    ssl: config.KAFKA_SECURITY_PROTOCOL === "SASL_SSL",
-    sasl: config.KAFKA_SECURITY_PROTOCOL === "PLAINTEXT" ? undefined
-      : config.KAFKA_SASL_MECHANISM === "plain"
-        ? { mechanism: "plain", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
-        : config.KAFKA_SASL_MECHANISM === "scram-sha-512"
-          ? { mechanism: "scram-sha-512", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
-          : { mechanism: "scram-sha-256", username: config.KAFKA_SASL_USERNAME, password: config.KAFKA_SASL_PASSWORD }
+let producerConnection: Promise<Producer> | undefined;
+let investigationConsumer: Consumer | undefined;
+
+function getProducer(): Promise<Producer> {
+  producerConnection ??= (async () => {
+    const producer = kafka.producer({ allowAutoTopicCreation: false });
+    await producer.connect();
+    return producer;
+  })().catch(error => {
+    producerConnection = undefined;
+    throw error;
   });
-  producer = kafka.producer({ allowAutoTopicCreation: false });
-  await producer.connect();
-  return producer;
+  return producerConnection;
 }
 
 export async function publishCommand(input: {
@@ -55,6 +62,25 @@ export async function publishCommand(input: {
   return eventId;
 }
 
+export async function consumeFindingInvestigations(handler: (command: unknown, heartbeat: () => Promise<void>) => Promise<void>) {
+  investigationConsumer = kafka.consumer({
+    groupId: "research-finding-investigations-v1", allowAutoTopicCreation: false,
+  });
+  await investigationConsumer.connect();
+  await investigationConsumer.subscribe({ topic: "research.investigation.commands.v1", fromBeginning: true });
+  await investigationConsumer.run({
+    eachMessage: async ({ message, heartbeat }) => {
+      let command: unknown;
+      try { command = JSON.parse(message.value?.toString() ?? "null"); }
+      catch { console.warn("[research-api] ignored an invalid investigation command"); return; }
+      await handler(command, heartbeat);
+    },
+  });
+}
+
 export async function disconnectKafka(): Promise<void> {
-  if (producer) await producer.disconnect();
+  await Promise.allSettled([
+    producerConnection?.then(producer => producer.disconnect()),
+    investigationConsumer?.disconnect(),
+  ]);
 }
