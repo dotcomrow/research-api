@@ -6,7 +6,7 @@ import { z, ZodError } from "zod";
 import { authenticate, extractBearer, principalSubject, requireWorkspace } from "./auth.js";
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
-import { disconnectKafka, publishCommand } from "./kafka.js";
+import { consumeFindingInvestigations, disconnectKafka, publishCommand } from "./kafka.js";
 import {
   getOpenWebUiResearchQuestion,
   listOpenWebUiResearchQuestions,
@@ -811,13 +811,31 @@ const investigationInput = z.object({
   context: z.record(z.string(), z.unknown()).default({})
 });
 
-app.post("/v1/projects/:projectId/investigations", async (req, res) => {
-  const input = investigationInput.parse(req.body);
-  const investigationId = randomUUID();
+async function createInvestigation(
+  input: z.infer<typeof investigationInput>,
+  scope: { workspaceId: string; projectId: string; actorPrincipalId: string; investigationId?: string },
+  audit: (client: PoolClient, data: Parameters<typeof recordAction>[2]) => Promise<void>,
+  seed?: { query: string; evidenceIds: string[] },
+  heartbeat: () => Promise<void> = async () => {},
+) {
+  const { workspaceId, projectId, actorPrincipalId, investigationId = randomUUID() } = scope;
+  const idempotencyKey = seed ? `finding-workflow:${investigationId}` : `manual:${investigationId}`;
   const suffix = investigationId.replace(/-/g, "").slice(0, 10);
-  const actorPrincipalId = requestPrincipal(req);
-  const created = await withWorkspace(req.workspaceId!, async (client) => {
-    const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
+  const created = await withWorkspace(workspaceId, async (client) => {
+    if (seed) await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [idempotencyKey]);
+    const existing = seed && await client.query(
+      `SELECT id FROM research.investigations WHERE id=$1 AND workspace_id=$2 AND project_id=$3 AND idempotency_key=$4`,
+      [investigationId, workspaceId, projectId, idempotencyKey],
+    );
+    if (existing && existing.rowCount) return rows<{ stepId: string; collectionSpecId: string; name: string }>(client,
+      `SELECT s.id AS "stepId", cs.id AS "collectionSpecId", cs.name
+       FROM research.investigation_steps s
+       JOIN research.investigation_task_links l ON l.investigation_step_id=s.id
+       JOIN research.collection_specs cs ON cs.id=l.collection_spec_id
+       WHERE s.investigation_id=$1 AND s.status IN ('planned','queued') ORDER BY s.step_order`,
+      [investigationId],
+    );
+    const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [projectId]);
     if (project.rowCount !== 1) throw Object.assign(new Error("project_not_found"), { statusCode: 404 });
     const recipeResult = await client.query(
       `SELECT recipe_key, version, definition, target_kinds
@@ -827,13 +845,17 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
     if (recipeResult.rowCount !== 1) throw Object.assign(new Error("investigation_recipe_not_found"), { statusCode: 404 });
     const recipe = recipeResult.rows[0] as { recipe_key: string; version: string; definition: { steps?: InvestigationRecipeStep[] }; target_kinds: string[] };
     if (!recipe.target_kinds.includes(input.targetKind)) throw Object.assign(new Error("target_kind_not_supported_by_recipe"), { statusCode: 400 });
-    const resolvedTarget = await resolveInvestigationTarget(client, req.params.projectId, input);
+    const resolvedTarget = seed
+      ? { searchText: seed.query, context: {
+        analysis_source: "finding-workflow-search", evidence_item_ids: seed.evidenceIds, finding_workflow_run_id: investigationId,
+      } }
+      : await resolveInvestigationTarget(client, projectId, input);
     const investigationContext = { ...input.context, ...resolvedTarget.context };
     let depth = 0;
     if (input.parentInvestigationId) {
       const parent = await client.query(
         "SELECT depth, max_depth FROM research.investigations WHERE id = $1 AND project_id = $2",
-        [input.parentInvestigationId, req.params.projectId]);
+        [input.parentInvestigationId, projectId]);
       if (parent.rowCount !== 1) throw Object.assign(new Error("parent_investigation_not_found"), { statusCode: 404 });
       depth = Number(parent.rows[0]!.depth) + 1;
       if (depth > Number(parent.rows[0]!.max_depth)) throw Object.assign(new Error("investigation_depth_limit_reached"), { statusCode: 409 });
@@ -850,10 +872,10 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
          context, requested_by, idempotency_key, started_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
          CASE WHEN $11 = 'running' THEN now() ELSE NULL END)`,
-      [investigationId, req.workspaceId, req.params.projectId, recipe.recipe_key, recipe.version,
+      [investigationId, workspaceId, projectId, recipe.recipe_key, recipe.version,
        input.parentInvestigationId ?? null, input.targetKind, input.targetId ?? null,
        input.targetName, input.targetUri ?? null, input.runNow ? "running" : "planned",
-       depth, input.maxDepth, investigationContext, requestPrincipal(req), `manual:${investigationId}`]);
+       depth, input.maxDepth, investigationContext, actorPrincipalId, idempotencyKey]);
     const spawned: Array<{ stepId: string; collectionSpecId: string; name: string }> = [];
     for (const [index, step] of steps.entries()) {
       const stepId = randomUUID();
@@ -877,19 +899,19 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
         `INSERT INTO research.source_connections
           (workspace_id, source_type_key, connection_key, name, status, configuration, created_by)
          VALUES ($1,$2,$3,$4,'configured',$5,$6) RETURNING id`,
-        [req.workspaceId, step.source_type_key, connectionKey, `${step.name}: ${input.targetName}`,
+        [workspaceId, step.source_type_key, connectionKey, `${step.name}: ${input.targetName}`,
          input.targetUri ? { url: input.targetUri } : {}, actorPrincipalId]);
       const query = await client.query(
         `INSERT INTO research.search_queries
           (project_id, query_key, name, query_text, query_definition, created_by)
          VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-        [req.params.projectId, queryKey, `${step.name}: ${input.targetName}`, resolvedTarget.searchText, queryDefinition, actorPrincipalId]);
+        [projectId, queryKey, `${step.name}: ${input.targetName}`, resolvedTarget.searchText, queryDefinition, actorPrincipalId]);
       const spec = await client.query(
         `INSERT INTO research.collection_specs
           (project_id, source_connection_id, search_query_id, spec_key, name,
            schedule_type, schedule_expression, schedule_timezone, next_run_at, created_by)
          VALUES ($1,$2,$3,$4,$5,'manual',NULL,'UTC',NULL,$6) RETURNING id, name`,
-        [req.params.projectId, connection.rows[0]!.id, query.rows[0]!.id, queryKey,
+        [projectId, connection.rows[0]!.id, query.rows[0]!.id, queryKey,
          `${step.name}: ${input.targetName}`, actorPrincipalId]);
       await client.query(
         `INSERT INTO research.investigation_steps
@@ -902,11 +924,11 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
          VALUES ($1,$2)`, [stepId, spec.rows[0]!.id]);
       spawned.push({ stepId, collectionSpecId: spec.rows[0]!.id as string, name: spec.rows[0]!.name as string });
     }
-    await recordAction(client, req, {
+    await audit(client, {
       actionKey: "investigation.create",
       resourceType: "investigation",
       resourceId: investigationId,
-      projectId: req.params.projectId,
+      projectId: projectId,
       status: input.runNow ? "requested" : "succeeded",
       metadata: { recipe_key: input.recipeKey, target_kind: input.targetKind, task_count: spawned.length,
         analysis_source: resolvedTarget.context.analysis_source ?? "submitted-target" }
@@ -918,18 +940,19 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
   if (input.runNow) {
     for (const task of created) {
       try {
+        await heartbeat();
         await publishCommand({
           topic: "research.collection.commands.v1",
           eventType: "research.collection.requested",
-          workspaceId: req.workspaceId!,
-          projectId: req.params.projectId,
+          workspaceId: workspaceId,
+          projectId: projectId,
           actorPrincipalId,
           idempotencyKey: `investigation:${investigationId}:${task.collectionSpecId}`,
           payload: {
             collection_spec_id: task.collectionSpecId,
             investigation_id: investigationId,
             investigation_step_id: task.stepId,
-            requested_by: requestPrincipal(req)
+            requested_by: actorPrincipalId
           }
         });
       } catch (error) {
@@ -938,12 +961,80 @@ app.post("/v1/projects/:projectId/investigations", async (req, res) => {
     }
   }
   if (queueErrors.length > 0) {
-    await withWorkspace(req.workspaceId!, (client) => client.query(
+    await withWorkspace(workspaceId, (client) => client.query(
       `UPDATE research.investigations SET status = 'partial', context = context || $2::jsonb, updated_at = now()
        WHERE id = $1`, [investigationId, JSON.stringify({ queue_errors: queueErrors })]));
   }
-  res.status(201).json({ investigationId, status: queueErrors.length > 0 ? "partial" : input.runNow ? "running" : "planned", tasks: created, queueErrors });
+  return { investigationId, status: queueErrors.length > 0 ? "partial" : input.runNow ? "running" : "planned", tasks: created, queueErrors };
+}
+
+app.post("/v1/projects/:projectId/investigations", async (req, res) => {
+  const result = await createInvestigation(investigationInput.parse(req.body), {
+    workspaceId: req.workspaceId!, projectId: req.params.projectId, actorPrincipalId: requestPrincipal(req),
+  }, (client, data) => recordAction(client, req, data));
+  res.status(201).json(result);
 });
+
+const findingInvestigationEvent = z.object({
+  event_type: z.literal("research.investigation.requested"),
+  workspace_id: z.uuid(),
+  project_id: z.uuid(),
+  actor_principal_id: z.string().regex(/^google:[A-Za-z0-9_-]{1,128}$/),
+  payload: z.strictObject({ run_id: z.uuid(), release_channel: z.enum(["preview", "production"]) }),
+});
+const investigationSeed = z.object({
+  investigationQuery: z.string().trim().min(2).max(300),
+  evidenceIds: z.array(z.uuid()).min(1).max(12),
+});
+const findingRecipe = z.strictObject({ key: z.enum(["generic-landscape", "product-landscape"]), version: z.literal("1.0.0") });
+
+async function processFindingInvestigation(command: unknown, heartbeat: () => Promise<void>) {
+  const parsed = findingInvestigationEvent.safeParse(command);
+  if (!parsed.success) return;
+  const { workspace_id: workspaceId, project_id: projectId, actor_principal_id: actorPrincipalId,
+    payload: { run_id: runId, release_channel: channel } } = parsed.data;
+  if (!await workspaceAccessible(workspaceId, actorPrincipalId, channel === "preview")) return;
+  const entry = await withWorkspace(workspaceId, async (client) => {
+    const { rows: [row] } = await client.query(
+      `SELECT r.finding_id, f.title, r.search_result, r.definition->'steps'->1->'recipe' AS recipe
+       FROM research.finding_workflow_runs r
+       JOIN research.finding_workflows w ON w.id=r.workflow_id AND w.workspace_id=r.workspace_id
+         AND w.project_id=r.project_id AND w.release_channel=r.release_channel
+       JOIN research.findings f ON f.id=r.finding_id AND f.workspace_id=r.workspace_id AND f.project_id=r.project_id
+       JOIN research.projects p ON p.id=r.project_id AND p.workspace_id=r.workspace_id AND p.status='active'
+       WHERE r.id=$1 AND r.workspace_id=$2 AND r.project_id=$3 AND r.release_channel=$4
+         AND r.status='investigating' AND w.principal_id=$5 AND f.status<>'archived'`,
+      [runId, workspaceId, projectId, channel, actorPrincipalId],
+    );
+    if (!row) return null;
+    const seed = investigationSeed.safeParse(row.search_result);
+    const recipe = findingRecipe.safeParse(row.recipe);
+    if (!seed.success || !recipe.success) return null;
+    const evidence = [...new Set(seed.data.evidenceIds)];
+    const checked = await client.query(
+      `SELECT e.id FROM research.evidence_items e JOIN research.artifacts a ON a.id=e.artifact_id AND a.project_id=e.project_id
+       WHERE e.workspace_id=$1 AND e.project_id=$2 AND e.id=ANY($3::uuid[]) AND a.deleted_at IS NULL`,
+      [workspaceId, projectId, evidence],
+    );
+    if (checked.rowCount !== evidence.length) return null;
+    return { findingId: row.finding_id as string, title: row.title as string,
+      seed: { query: seed.data.investigationQuery, evidenceIds: evidence }, recipe: recipe.data };
+  });
+  if (!entry) return;
+  const targetName = entry.title.trim().slice(0, 300);
+  await createInvestigation(investigationInput.parse({
+    recipeKey: entry.recipe.key, recipeVersion: entry.recipe.version,
+    targetKind: "finding", targetId: entry.findingId, targetName: targetName.length >= 2 ? targetName : "Saved finding",
+    context: { seed_evidence_ids: entry.seed.evidenceIds }, runNow: true,
+  }), { workspaceId, projectId, actorPrincipalId, investigationId: runId }, async (client, data) => {
+    await client.query(
+      `INSERT INTO research.action_audit
+        (workspace_id,project_id,actor_principal_id,action_key,resource_type,resource_id,correlation_id,status,metadata)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [workspaceId, projectId, actorPrincipalId, data.actionKey, data.resourceType, data.resourceId, runId, data.status, data.metadata],
+    );
+  }, entry.seed, heartbeat);
+}
 
 const continuousSourceKeys = ["apple-app-store", "hacker-news", "public-web"] as const;
 const programInput = z.object({
@@ -1808,6 +1899,10 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 const server = app.listen(config.PORT, () => console.log(`[research-api] listening on ${config.PORT}`));
+
+void consumeFindingInvestigations(processFindingInvestigation).catch(() => {
+  console.error("[research-api] finding investigation command consumer could not start");
+});
 
 const previewFulfillment = express();
 previewFulfillment.disable("x-powered-by");
