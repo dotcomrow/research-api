@@ -7,6 +7,7 @@ import { authenticate, extractBearer, principalSubject, requireWorkspace } from 
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
 import { prepareQueryDefinition, validateGooglePlaySource } from "./extraction.js";
+import { programInput, programSeeds, programQuery } from "./program-sources.js";
 import { consumeFindingInvestigations, disconnectKafka, publishCommand } from "./kafka.js";
 import {
   getOpenWebUiResearchQuestion,
@@ -1037,22 +1038,6 @@ async function processFindingInvestigation(command: unknown, heartbeat: () => Pr
   }, entry.seed, heartbeat);
 }
 
-const continuousSourceKeys = ["apple-app-store", "hacker-news", "public-web"] as const;
-const programInput = z.object({
-  programKey: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/),
-  name: z.string().min(2).max(160),
-  description: z.string().max(4000).optional(),
-  seedTerms: z.array(z.string().min(2).max(300)).min(1).max(50),
-  seedUrls: z.array(z.string().url().max(2000)).max(50).default([]),
-  sources: z.array(z.enum(continuousSourceKeys)).min(1),
-  scanInterval: z.string().regex(/^\d+(s|m|h|d)$/i).default("1d"),
-  followLinks: z.boolean().default(true),
-  maxDepth: z.number().int().min(0).max(10).default(2),
-  maxLinksPerPage: z.number().int().min(1).max(200).default(40),
-  maxPagesPerCycle: z.number().int().min(1).max(1000).default(100),
-  startNow: z.boolean().default(true)
-});
-
 app.get("/v1/projects/:projectId/programs", async (req, res) => {
   const programs = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT * FROM research.research_program_status
@@ -1088,8 +1073,8 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
           (id, program_id, source_type_key, status, scan_interval, configuration, next_scan_at)
          VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $4 = 'active' THEN now() ELSE NULL END)`,
         [sourceId, programId, sourceTypeKey, input.startNow ? "active" : "paused", input.scanInterval,
-         { follow_links: input.followLinks, max_depth: input.maxDepth, max_links_per_page: input.maxLinksPerPage }]);
-      const seeds = sourceTypeKey === "public-web" ? input.seedUrls : input.seedTerms;
+         { follow_links: input.followLinks, max_depth: input.maxDepth, max_links_per_page: input.maxLinksPerPage, ...(input.market ? {market:input.market} : {}), ...(sourceTypeKey === "google-play" ? {categories: input.googlePlayCategories} : {}) }]);
+      const seeds = programSeeds(input, sourceTypeKey);
       for (const [seedIndex, seedValue] of seeds.entries()) {
         const taskSuffix = `${sourceTypeKey}-${seedIndex}-${programId.replace(/-/g, "").slice(0, 8)}`;
         const taskKey = safeKey(taskSuffix).slice(0, 63);
@@ -1098,15 +1083,15 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
             (workspace_id, source_type_key, connection_key, name, status, configuration, created_by)
            VALUES ($1,$2,$3,$4,'configured',$5,$6) RETURNING id`,
           [req.workspaceId, sourceTypeKey, taskKey, `${input.name}: ${seedValue}`,
-           { program_id: programId, program_source_id: sourceId, url: sourceTypeKey === "public-web" ? seedValue : undefined },
+           sourceTypeKey === "google-play" ? {provider:"public-storefront"} :
+            { program_id: programId, program_source_id: sourceId, url: sourceTypeKey === "public-web" ? seedValue : undefined },
            actorPrincipalId]);
         const query = await client.query(
           `INSERT INTO research.search_queries
             (project_id, query_key, name, query_text, query_definition, created_by)
            VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
           [req.params.projectId, taskKey, `${sourceTypeKey}: ${seedValue}`, seedValue,
-           { target_name: seedValue, urls: sourceTypeKey === "public-web" ? [seedValue] : undefined,
-             program_id: programId, program_source_id: sourceId, continuous: true, country: "us", limit: 50, review_limit: 100 },
+           programQuery(input, sourceTypeKey, seedValue, programId, sourceId),
            actorPrincipalId]);
         const spec = await client.query(
           `INSERT INTO research.collection_specs
@@ -1125,7 +1110,7 @@ app.post("/v1/projects/:projectId/programs", async (req, res) => {
           `INSERT INTO research.research_program_tasks
             (program_id, program_source_id, collection_spec_id, seed_kind, seed_value)
            VALUES ($1,$2,$3,$4,$5)`,
-          [programId, sourceId, spec.rows[0]!.id, sourceTypeKey === "public-web" ? "url" : "term", seedValue]);
+          [programId, sourceId, spec.rows[0]!.id, sourceTypeKey === "public-web" ? "url" : sourceTypeKey === "google-play" ? "category" : "term", seedValue]);
         tasks.push({ collectionSpecId: spec.rows[0]!.id as string, sourceTypeKey, seedValue });
         if (sourceTypeKey === "public-web") {
           await client.query(
@@ -1936,3 +1921,4 @@ async function shutdown(signal: string): Promise<void> {
 
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
+
