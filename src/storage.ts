@@ -121,6 +121,17 @@ export async function getWorkspaceStorageUsage(
     bytes: finiteNumber(row.bytes),
     recordCount: finiteNumber(row.record_count),
   }));
+  // The supplemental meter is optional during a rolling schema/API deployment.
+  const datasetMeter = await client.query<{available:boolean}>("SELECT to_regprocedure('research.dataset_workflow_storage_usage(uuid)') IS NOT NULL AS available");
+  if (datasetMeter.rows[0]?.available) {
+    const {rows:[additional]} = await client.query<{bytes:string;record_count:string}>(
+      "SELECT bytes::text,record_count::text FROM research.dataset_workflow_storage_usage($1)",[workspaceId]);
+    const category = categories.find(x=>x.key==="configuration");
+    if(category&&additional){
+      category.bytes+=finiteNumber(additional.bytes);
+      category.recordCount+=finiteNumber(additional.record_count);
+    }
+  }
   const usedBytes = categories.reduce((total, category) => total + category.bytes, 0);
   const configured = limitResult.rows[0];
   const quotaBytes = finiteNumber(configured?.quota_bytes);
@@ -204,3 +215,4 @@ export async function previewCleanupRule(
     oldestCapturedAt: row?.oldest_captured_at ?? null,
   };
 }
+
