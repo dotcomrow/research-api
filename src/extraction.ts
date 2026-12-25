@@ -43,6 +43,39 @@ const extractionInput = z.object({
 
 const appleReviewInput = z.object({ track_id: z.string().regex(/^[0-9]{1,20}$/).optional() });
 
+
+const googlePlayPackage = z.string().max(255).regex(/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/);
+const googlePlayCategory = z.string().regex(/^[A-Z][A-Z0-9_]{1,49}$/);
+const googlePlayQuery = z.object({
+  package_id: googlePlayPackage.optional(),
+  category: googlePlayCategory.optional(),
+  country: z.string().regex(/^[a-z]{2}$/i).optional(),
+  max_apps: z.number().int().min(1).max(25).optional(),
+  review_limit: z.number().int().min(0).max(100).optional(),
+  min_downloads: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  min_rating_count: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  max_rating: z.number().min(1).max(5).optional(),
+  keyword: z.string().trim().min(1).max(200).optional(),
+  target_name: z.string().trim().min(1).max(160).optional(),
+}).refine(q => !(q.category && q.package_id), {message:"Choose a public category or exact package ID, not both"});
+const googlePlayConfiguration = z.strictObject({provider: z.literal("public-storefront").optional()});
+
+/** The existing generic source form can supply a public category/package via query text. */
+export function validateGooglePlaySource(configuration: Record<string, unknown>, definition: Record<string, unknown>,
+  credentialRef: string | null | undefined, queryText: string | null | undefined): void {
+  googlePlayConfiguration.parse(configuration);
+  if (credentialRef != null) throw Object.assign(new Error("google_play_credentials_not_supported"), {statusCode:400});
+  const query = googlePlayQuery.parse(definition);
+  const fallbackPackage = queryText != null && googlePlayPackage.safeParse(queryText).success;
+  const fallbackCategory = queryText != null && googlePlayCategory.safeParse(queryText).success;
+  if (query.category && fallbackPackage && !query.package_id) throw Object.assign(new Error("google_play_package_category_conflict"), {statusCode:400});
+  if (!query.package_id && !query.category && !fallbackPackage && !fallbackCategory)
+    throw Object.assign(new Error("google_play_category_or_package_required"), {statusCode:400});
+  const extraction = extractionInput.parse(definition.ai_extraction);
+  if (extraction?.enabled && extraction.profile === "review-v1" && query.review_limit === 0)
+    throw Object.assign(new Error("google_play_review_limit_must_be_positive"), {statusCode:400});
+}
+
 /** Resolve profiles before persistence so every collector receives the same task definition. */
 export function prepareQueryDefinition(sourceTypeKey: string, definition: Record<string, unknown>): Record<string, unknown> {
   const extraction = extractionInput.parse(definition.ai_extraction);
