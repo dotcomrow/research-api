@@ -6,7 +6,7 @@ import { z, ZodError } from "zod";
 import { authenticate, extractBearer, principalSubject, requireWorkspace } from "./auth.js";
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
-import { prepareQueryDefinition } from "./extraction.js";
+import { prepareQueryDefinition, validateGooglePlaySource } from "./extraction.js";
 import { consumeFindingInvestigations, disconnectKafka, publishCommand } from "./kafka.js";
 import {
   getOpenWebUiResearchQuestion,
@@ -713,7 +713,7 @@ app.post("/v1/projects/:projectId/policy-re-evaluations", async (req, res) => {
 app.get("/v1/source-types", async (req, res) => {
   const sourceTypes = await withWorkspace(req.workspaceId!, (client) => rows(client,
     `SELECT source_type_key, category, name, auth_type, enabled_by_default, capabilities, policy,
-            source_type_key IN ('manual-note','public-web','public-api','public-video','rss-atom','apple-app-store','hacker-news') AS connector_available
+            source_type_key IN ('manual-note','public-web','public-api','public-video','rss-atom','apple-app-store','google-play','hacker-news') AS connector_available
      FROM research.source_types ORDER BY category, name`));
   res.json({ sourceTypes });
 });
@@ -1330,7 +1330,8 @@ function validatePublicVideoSource(configuration: Record<string, unknown>, query
   validateSourceAuthentication(parsed, credentialRef);
 }
 
-function prepareSourceQuery(sourceTypeKey: string, configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): Record<string, unknown> {
+function prepareSourceQuery(sourceTypeKey: string, configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined, queryText?: string | null): Record<string, unknown> {
+  if (sourceTypeKey === "google-play") validateGooglePlaySource(configuration, queryDefinition, credentialRef, queryText);
   if (sourceTypeKey === "public-api") validatePublicApiSource(configuration, queryDefinition, credentialRef);
   if (sourceTypeKey === "public-web") validatePublicWebSource(configuration, queryDefinition, credentialRef);
   if (sourceTypeKey === "public-video") validatePublicVideoSource(configuration, queryDefinition, credentialRef);
@@ -1353,7 +1354,7 @@ const sourceInput = z.object({
 
 app.post("/v1/projects/:projectId/sources", async (req, res) => {
   const input = sourceInput.parse(req.body);
-  const queryDefinition = prepareSourceQuery(input.sourceTypeKey, input.configuration, input.queryDefinition, input.credentialRef);
+  const queryDefinition = prepareSourceQuery(input.sourceTypeKey, input.configuration, input.queryDefinition, input.credentialRef, input.queryText);
   const actorPrincipalId = requestPrincipal(req);
   const result = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
@@ -1435,7 +1436,7 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
   const task = await withWorkspace(req.workspaceId!, async (client) => {
     const existing = await client.query(
       `SELECT cs.id, cs.search_query_id, cs.source_connection_id,
-              sc.source_type_key, sc.configuration, sc.credential_ref, sq.query_definition
+              sc.source_type_key, sc.configuration, sc.credential_ref, sq.query_definition, sq.query_text
        FROM research.collection_specs cs
        JOIN research.source_connections sc ON sc.id = cs.source_connection_id
        LEFT JOIN research.search_queries sq ON sq.id = cs.search_query_id
@@ -1449,7 +1450,8 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
       queryDefinition = prepareSourceQuery(current.source_type_key,
         input.connectionConfiguration ?? current.configuration ?? {},
         input.queryDefinition ?? current.query_definition ?? {},
-        input.credentialRef !== undefined ? input.credentialRef : current.credential_ref
+        input.credentialRef !== undefined ? input.credentialRef : current.credential_ref,
+        input.queryText !== undefined ? input.queryText : current.query_text
       );
     }
     await client.query(

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ZodError } from "zod";
-import { prepareQueryDefinition } from "../src/extraction.js";
+import { prepareQueryDefinition, validateGooglePlaySource } from "../src/extraction.js";
 
 const review = { enabled: true, profile: "review-v1" };
 const apple = "apple-app-store";
@@ -75,4 +75,22 @@ test("optional Apple review track IDs are digit strings with at most 20 digits",
     assert.throws(() => prepareQueryDefinition(apple, { track_id, ai_extraction: review }), ZodError);
   }
   assert.doesNotThrow(() => prepareQueryDefinition("public-api", { track_id: "custom", ai_extraction: review }));
+});
+
+test("Google Play sources accept public categories and exact package IDs, with no credentials", () => {
+  for (const definition of [{category:"BUSINESS", max_apps:10, min_downloads:100000, max_rating:3.5, min_rating_count:500, review_limit:25, ai_extraction:review}, {package_id:"com.example.app", country:"US"}, {category:"PRODUCTIVITY", review_limit:0}]) {
+    assert.doesNotThrow(() => validateGooglePlaySource({}, definition, null, null));
+  }
+  assert.doesNotThrow(() => validateGooglePlaySource({provider:"public-storefront"}, {ai_extraction:review}, null, "BUSINESS"));
+  assert.doesNotThrow(() => validateGooglePlaySource({}, {}, null, "com.example.app"));
+  assert.throws(() => validateGooglePlaySource({}, {}, null, "calendar apps"), /category_or_package_required/);
+  assert.throws(() => validateGooglePlaySource({}, {package_id:"com.example.app", category:"BUSINESS"}, null, null), ZodError);
+  assert.throws(() => validateGooglePlaySource({}, {category:"BUSINESS"}, null, "com.example.app"), /package_category_conflict/);
+  assert.throws(() => validateGooglePlaySource({}, {category:"BUSINESS", review_limit:0, ai_extraction:review}, null, null), /review_limit_must_be_positive/);
+  for (const invalid of [{max_apps:26}, {min_downloads:-1}, {max_rating:6}, {review_limit:101}, {country:"USA"}]) {
+    assert.throws(() => validateGooglePlaySource({}, {category:"BUSINESS", ...invalid}, null, null), ZodError);
+  }
+  assert.throws(() => validateGooglePlaySource({auth:{type:"basic"}}, {}, null, "BUSINESS"), ZodError);
+  assert.throws(() => validateGooglePlaySource({}, {}, "secret/example", "BUSINESS"), /credentials_not_supported/);
+  assert.equal((prepareQueryDefinition("google-play", {category:"BUSINESS", ai_extraction:review}).ai_extraction as Record<string, unknown>).profile,"review-v1");
 });
