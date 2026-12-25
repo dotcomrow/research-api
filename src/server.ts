@@ -6,6 +6,7 @@ import { z, ZodError } from "zod";
 import { authenticate, extractBearer, principalSubject, requireWorkspace } from "./auth.js";
 import { config } from "./config.js";
 import { pool, rows, withWorkspace } from "./db.js";
+import { prepareQueryDefinition } from "./extraction.js";
 import { consumeFindingInvestigations, disconnectKafka, publishCommand } from "./kafka.js";
 import {
   getOpenWebUiResearchQuestion,
@@ -882,7 +883,7 @@ async function createInvestigation(
       const stepKey = safeKey(step.step_key);
       const connectionKey = `inv-${suffix}-${stepKey}`.slice(0, 63);
       const queryKey = `inv-${suffix}-${stepKey}`.slice(0, 63);
-      const queryDefinition = {
+      const queryDefinition = prepareQueryDefinition(step.source_type_key, {
         ...(step.query_definition ?? {}),
         target_name: resolvedTarget.searchText,
         display_target_name: input.targetName,
@@ -894,7 +895,7 @@ async function createInvestigation(
         country: "us",
         limit: 20,
         review_limit: 25
-      };
+      });
       const connection = await client.query(
         `INSERT INTO research.source_connections
           (workspace_id, source_type_key, connection_key, name, status, configuration, created_by)
@@ -1238,12 +1239,6 @@ const sourceAuthenticationInput = z.object({
   scopes: z.string().max(2000).optional(),
   audience: z.string().max(2000).optional()
 }).default({ type: "none" });
-const aiExtractionInput = z.object({
-  enabled: z.boolean(),
-  prompt: z.string().max(12000).default(""),
-  output_format: z.enum(["text", "json"]).default("text"),
-  json_schema: z.record(z.string(), z.unknown()).default({})
-}).optional();
 const publicApiConfigurationInput = z.object({
   endpoint: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://"), "endpoint must use HTTP or HTTPS"),
   protocol: z.enum(["rest", "graphql"]),
@@ -1273,7 +1268,6 @@ const publicApiQueryDefinitionInput = z.object({
     content_path: z.string().max(500).default(""), published_at_path: z.string().max(500).default("")
   }),
   response_schema: z.record(z.string(), z.unknown()).default({})
-  ,ai_extraction: aiExtractionInput
 }).passthrough();
 
 const publicWebConfigurationInput = z.object({
@@ -1282,8 +1276,7 @@ const publicWebConfigurationInput = z.object({
   auth: sourceAuthenticationInput
 }).passthrough();
 const publicWebQueryDefinitionInput = z.object({
-  urls: z.array(z.string().url()).min(1).max(50),
-  ai_extraction: aiExtractionInput
+  urls: z.array(z.string().url()).min(1).max(50)
 }).passthrough();
 const publicVideoConfigurationInput = z.object({
   video_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://")),
@@ -1298,14 +1291,8 @@ const publicVideoQueryDefinitionInput = z.object({
   transcript_url: z.string().url().refine((value) => value.startsWith("https://") || value.startsWith("http://")).optional(),
   transcript_response_format: z.enum(["auto", "json", "xml", "text"]).default("auto"),
   transcript_text_path: z.string().max(500).default("text"),
-  language: z.string().max(80).optional(),
-  ai_extraction: aiExtractionInput
+  language: z.string().max(80).optional()
 }).passthrough();
-
-function validateAiExtraction(definition: Record<string, unknown>): void {
-  const extraction = aiExtractionInput.parse(definition.ai_extraction);
-  if (extraction?.enabled && !extraction.prompt.trim()) throw Object.assign(new Error("ai_extraction_prompt_required"), { statusCode: 400 });
-}
 
 function validateSourceAuthentication(configuration: { headers: Record<string, string | number | boolean>; auth: z.infer<typeof sourceAuthenticationInput> }, credentialRef: string | null | undefined): void {
   const forbidden = Object.keys(configuration.headers).find((key) => ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"].includes(key.toLowerCase()));
@@ -1325,14 +1312,12 @@ function validatePublicApiSource(configuration: Record<string, unknown>, queryDe
   if (parsed.protocol === "graphql" && !definition.graphql_query.trim()) throw Object.assign(new Error("graphql_query_required"), { statusCode: 400 });
   if (parsed.protocol === "graphql" && parsed.response_format !== "auto" && parsed.response_format !== "json") throw Object.assign(new Error("graphql_response_format_must_be_json"), { statusCode: 400 });
   validateSourceAuthentication(parsed, credentialRef);
-  validateAiExtraction(queryDefinition);
 }
 
 function validatePublicWebSource(configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
   const parsed = publicWebConfigurationInput.parse(configuration);
   publicWebQueryDefinitionInput.parse(queryDefinition);
   validateSourceAuthentication(parsed, credentialRef);
-  validateAiExtraction(queryDefinition);
 }
 
 function validatePublicVideoSource(configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
@@ -1343,14 +1328,13 @@ function validatePublicVideoSource(configuration: Record<string, unknown>, query
   if (parsed.transcript_mode === "transcription-api" && !parsed.transcript_endpoint) throw Object.assign(new Error("transcription_endpoint_required"), { statusCode: 400 });
   if (parsed.transcript_mode === "openwebui" && parsed.auth.type !== "none") throw Object.assign(new Error("openwebui_transcription_uses_user_identity"), { statusCode: 400 });
   validateSourceAuthentication(parsed, credentialRef);
-  validateAiExtraction(queryDefinition);
 }
 
-function validateSource(sourceTypeKey: string, configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): void {
+function prepareSourceQuery(sourceTypeKey: string, configuration: Record<string, unknown>, queryDefinition: Record<string, unknown>, credentialRef: string | null | undefined): Record<string, unknown> {
   if (sourceTypeKey === "public-api") validatePublicApiSource(configuration, queryDefinition, credentialRef);
   if (sourceTypeKey === "public-web") validatePublicWebSource(configuration, queryDefinition, credentialRef);
   if (sourceTypeKey === "public-video") validatePublicVideoSource(configuration, queryDefinition, credentialRef);
-  if (!["public-api", "public-web", "public-video"].includes(sourceTypeKey)) validateAiExtraction(queryDefinition);
+  return prepareQueryDefinition(sourceTypeKey, queryDefinition);
 }
 
 const sourceInput = z.object({
@@ -1369,7 +1353,7 @@ const sourceInput = z.object({
 
 app.post("/v1/projects/:projectId/sources", async (req, res) => {
   const input = sourceInput.parse(req.body);
-  validateSource(input.sourceTypeKey, input.configuration, input.queryDefinition, input.credentialRef);
+  const queryDefinition = prepareSourceQuery(input.sourceTypeKey, input.configuration, input.queryDefinition, input.credentialRef);
   const actorPrincipalId = requestPrincipal(req);
   const result = await withWorkspace(req.workspaceId!, async (client) => {
     const project = await client.query("SELECT id FROM research.projects WHERE id = $1", [req.params.projectId]);
@@ -1385,7 +1369,7 @@ app.post("/v1/projects/:projectId/sources", async (req, res) => {
         (project_id, query_key, name, query_text, query_definition, created_by)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, query_key, name`,
-      [req.params.projectId, input.queryKey, `${input.name} query`, input.queryText ?? null, input.queryDefinition, actorPrincipalId]);
+      [req.params.projectId, input.queryKey, `${input.name} query`, input.queryText ?? null, queryDefinition, actorPrincipalId]);
     const [spec] = await rows<Record<string, unknown>>(client,
       `INSERT INTO research.collection_specs
         (project_id, source_connection_id, search_query_id, spec_key, name,
@@ -1459,11 +1443,10 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
       [req.params.specId, req.params.projectId]);
     if (existing.rowCount !== 1) return null;
     const current = existing.rows[0]!;
-    if ((["public-api", "public-web", "public-video"] as string[]).includes(current.source_type_key) && (
-      input.connectionConfiguration !== undefined || input.queryDefinition !== undefined
-      || input.credentialRef !== undefined || input.queryText !== undefined
-    )) {
-      validateSource(current.source_type_key,
+    let queryDefinition: Record<string, unknown> | undefined;
+    if (input.connectionConfiguration !== undefined || input.queryDefinition !== undefined
+      || input.credentialRef !== undefined || input.queryText !== undefined) {
+      queryDefinition = prepareSourceQuery(current.source_type_key,
         input.connectionConfiguration ?? current.configuration ?? {},
         input.queryDefinition ?? current.query_definition ?? {},
         input.credentialRef !== undefined ? input.credentialRef : current.credential_ref
@@ -1492,7 +1475,7 @@ app.patch("/v1/projects/:projectId/collection-specs/:specId", async (req, res) =
            query_definition = COALESCE($4, query_definition),
            updated_at = now()
          WHERE id = $1`,
-        [current.search_query_id, input.queryText !== undefined, input.queryText ?? null, input.queryDefinition ?? null]);
+        [current.search_query_id, input.queryText !== undefined, input.queryText ?? null, input.queryDefinition === undefined ? null : queryDefinition]);
     }
     if (input.connectionConfiguration !== undefined || input.credentialRef !== undefined) {
       await client.query(

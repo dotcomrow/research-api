@@ -60,6 +60,31 @@ transcripts; and an optional user-scoped OpenWebUI extraction prompt. Credential
 references are restricted to flat `secret/research-api-*` or
 `secret/research-source-*` Vault paths whose single key is named `value`.
 
+### Review extraction
+
+To analyze reviews, include this setting alongside the source's other
+`queryDefinition` fields in `POST /v1/projects/{projectId}/sources` or
+`PATCH /v1/projects/{projectId}/collection-specs/{specId}`.
+
+```json
+{
+  "queryDefinition": {
+    "ai_extraction": { "enabled": true, "profile": "review-v1" }
+  }
+}
+```
+
+The API saves the profile with its own prompt and JSON Schema. Investigation
+recipe steps can opt in with the same setting in `query_definition`. Apple App
+Store tasks can include a `track_id` string of 1–20 digits in the definition.
+PATCH replaces the entire definition when supplied, so retain other source
+settings when editing. Omit the profile to use a custom prompt.
+
+Each review distinguishes firsthand software payments from absent or ambiguous
+evidence. It includes a verbatim quote, a reason, the reviewer's stance, and
+a job key shared across products, complaints and benefits. Missing details
+such as a workaround or outcome are empty strings.
+
 ## Validate
 
 ```sh
