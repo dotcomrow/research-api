@@ -108,3 +108,9 @@ keeps an archived order marker without membership to reject delayed activations.
 A shared workspace, changed owner or missing binding is rejected. Existing
 workspaces, files held outside the Research database and global identity records
 are outside this workspace cleanup.
+
+## License
+
+Original work in this repository is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party materials and files with separate license notices retain their own terms.
