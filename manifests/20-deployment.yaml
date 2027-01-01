@@ -35,6 +35,7 @@ spec:
           ports:
             - { name: http, containerPort: 8080 }
             - { name: billing-preview, containerPort: 8081 }
+            - { name: billing-prod, containerPort: 8083 }
           envFrom:
             - configMapRef: { name: research-api }
           env:
