@@ -6,6 +6,7 @@ metadata:
 data:
   PORT: "8080"
   BILLING_PREVIEW_PORT: "8081"
+  BILLING_PRODUCTION_PORT: "8083"
   BILLING_PREVIEW_COLLECTION_CLEANUP_URL: "http://research-collection-cleanup.research.svc.cluster.local:8081"
   BILLING_PREVIEW_CHAT_CLEANUP_URL: "http://research-processing-cleanup.research.svc.cluster.local:8081"
   DB_SSLMODE: "disable"

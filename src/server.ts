@@ -1,3 +1,4 @@
+import { ProductionWorkspaceConflict, productionBillingWorkspacePrefix, provisionProductionBillingWorkspace } from "./production-billing-workspace.js";
 import { createHash, randomUUID } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
@@ -168,7 +169,8 @@ app.post("/v1/workspaces", async (req, res) => {
     return;
   }
   const input = workspaceInput.parse(req.body);
-  if (input.workspaceKey.startsWith(previewBillingWorkspacePrefix)) {
+  if (input.workspaceKey.startsWith(previewBillingWorkspacePrefix) ||
+      input.workspaceKey.startsWith(productionBillingWorkspacePrefix)) {
     res.status(400).json({ error: "reserved_workspace_key" });
     return;
   }
@@ -1911,10 +1913,42 @@ const previewServer = config.BILLING_PREVIEW_PORT
   ? previewFulfillment.listen(config.BILLING_PREVIEW_PORT)
   : undefined;
 
+const productionFulfillment = express();
+productionFulfillment.disable("x-powered-by");
+productionFulfillment.use(express.json({ limit: "2kb" }));
+const productionWorkspaceRequest = z.strictObject({
+  principal: z.string().regex(/^google:[A-Za-z0-9_-]{1,128}$/),
+});
+productionFulfillment.post("/v1/orders/:orderId/workspace", async (req, res) => {
+  const orderId = z.uuidv4().safeParse(req.params.orderId);
+  const command = productionWorkspaceRequest.safeParse(req.body);
+  if (!orderId.success || !command.success) {
+    res.status(400).json({ error: "invalid_workspace_command" });
+    return;
+  }
+  try {
+    const workspaceId = orderId.data.toLowerCase();
+    await withWorkspace(workspaceId, client =>
+      provisionProductionBillingWorkspace(client, workspaceId, command.data.principal));
+    res.json({ result: "ready" });
+  } catch (error) {
+    if (error instanceof ProductionWorkspaceConflict) {
+      res.status(409).json({ error: error.message });
+      return;
+    }
+    console.error("[research-api] production billing workspace operation failed");
+    res.status(503).json({ error: "workspace_operation_failed" });
+  }
+});
+const productionBillingServer = config.BILLING_PRODUCTION_PORT
+  ? productionFulfillment.listen(config.BILLING_PRODUCTION_PORT)
+  : undefined;
+
 async function shutdown(signal: string): Promise<void> {
   console.log(`[research-api] ${signal} received`);
   server.close();
   previewServer?.close();
+  productionBillingServer?.close();
   await Promise.allSettled([disconnectKafka(), pool.end()]);
   process.exit(0);
 }
